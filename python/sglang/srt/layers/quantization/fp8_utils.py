@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
-from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.fp8_block32_sm90 import (
     fp8_block32_sm90_gemm,
+    is_h20_sm90,
     prefers_fp8_block32_sm90_over_deepgemm,
     supports_fp8_block32_sm90_weight,
     use_fp8_block32_sm90_gemm,
@@ -779,7 +779,7 @@ def _is_h20() -> bool:
     SXM H100/H200), matched by SKU name rather than SM count so MIG slices of
     bandwidth-bound H100/H200 parts are not misclassified.
     """
-    return current_arch().is_h20
+    return is_h20_sm90()
 
 
 def dispatch_w8a8_block_fp8_linear(

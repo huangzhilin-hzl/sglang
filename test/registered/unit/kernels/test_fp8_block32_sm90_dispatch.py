@@ -594,7 +594,7 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
             [("enter", "cuda:1"), ("launch", (160,)), ("exit", "cuda:1")],
         )
 
-    def test_cuda_arch_is_h20_and_deepgemm_hybrid_preference(self):
+    def test_is_h20_sm90_and_deepgemm_hybrid_preference(self):
         for arch, expected in (
             (_cuda_arch(9, 0, 78, "NVIDIA H20"), True),
             (_cuda_arch(9, 0, 78, "NVIDIA H20-3e"), True),
@@ -605,8 +605,11 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
             (_hip_arch("gfx950"), False),
             (DeviceArch(), False),
         ):
-            with self.subTest(arch=arch):
-                self.assertEqual(arch.is_h20, expected)
+            with (
+                self.subTest(arch=arch),
+                patch.object(arch_module, "_DEVICE_ARCH", arch),
+            ):
+                self.assertEqual(fp8_block32_sm90.is_h20_sm90(), expected)
 
         with patch.object(fp8_block32_sm90, "_sm_count", return_value=78):
             # M <= 16: narrow/medium N (< 0.75 * sm_count tiles) or short K (<= 320).

@@ -74,11 +74,6 @@ class DeviceArch:
     def supports_pdl(self) -> bool:
         return False
 
-    @property
-    def is_h20(self) -> bool:
-        """Whether this is an H20-family SM90 GPU (H20 / H20-3e, not H200)."""
-        return False
-
     def is_sm(self, major: int, minor: Optional[int] = None) -> bool:
         """Whether this is an NVIDIA GPU of SM `major` (any minor) or SM `major.minor`."""
         return False

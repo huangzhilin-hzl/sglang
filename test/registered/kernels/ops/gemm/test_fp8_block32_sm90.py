@@ -9,6 +9,7 @@ from sglang.kernels.ops.gemm.fp8_block32_sm90 import (
     _fp8_block32_splitk_reduce_kernel,
     _fp8_block32_swapab_wgmma_kernel,
     fp8_block32_sm90_gemm,
+    is_h20_sm90,
     use_fp8_block32_sm90_gemm,
 )
 from sglang.kernels.ops.gemm.fp8_kernel import w8a8_block_fp8_matmul_triton
@@ -298,7 +299,7 @@ class TestFp8Block32Sm90Gemm(CustomTestCase):
         from sglang.srt.layers import deep_gemm_wrapper
         from sglang.srt.layers.quantization import fp8_utils
 
-        if not (deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and current_arch().is_h20):
+        if not (deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and is_h20_sm90()):
             self.skipTest("Requires H20 with JIT DeepGEMM enabled")
 
         cases = [

@@ -34,6 +34,8 @@ H100 PCIe, 132-SM H100/H200 SXM):
 from __future__ import annotations
 
 import math
+import re
+from functools import lru_cache
 from typing import Optional, Sequence
 
 import torch
@@ -44,6 +46,9 @@ from sglang.kernels.arch import current_arch
 from sglang.srt.utils.custom_op import register_custom_op
 
 _SPLIT_K_CANDIDATES = (1, 2, 4, 8, 16)
+# "H20" is a substring of "H200", so match an explicit SKU boundary:
+# "NVIDIA H20" and "NVIDIA H20-3e" match, while "NVIDIA H200" does not.
+_H20_NAME = re.compile(r"NVIDIA H20($|[-\s])")
 
 
 @triton.jit
@@ -430,6 +435,17 @@ def _sm_count() -> int:
     return current_arch().num_sms
 
 
+@lru_cache(maxsize=8)
+def _is_h20_device_name(name: str) -> bool:
+    return bool(_H20_NAME.match(name))
+
+
+def is_h20_sm90() -> bool:
+    """Whether the current GPU is an H20-family SM90 part (H20 / H20-3e, not H200)."""
+    arch = current_arch()
+    return arch.is_sm(9, 0) and _is_h20_device_name(arch.name)
+
+
 def prefers_fp8_block32_sm90_over_deepgemm(m: int, n: int, k: int) -> bool:
     """Whether the SM90 Triton block-32x32 kernel beats DeepGEMM on H20.
 
@@ -663,7 +679,7 @@ def _launch_fp8_block32_sm90_gemm(
 
     with torch.cuda.device(A.device):
         if (
-            current_arch().is_h20
+            is_h20_sm90()
             and m == 1
             and (n // 32) >= (sm_count * 6) // 5
             and num_k_groups <= 32
