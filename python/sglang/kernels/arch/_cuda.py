@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import re
 from functools import cached_property
 from typing import Optional, Tuple
 
 from sglang.kernels.arch.base import DeviceArch
+
+# "H20" is a substring of "H200", so match an explicit SKU boundary:
+# "NVIDIA H20" and "NVIDIA H20-3e" match, while "NVIDIA H200" does not.
+_H20_NAME = re.compile(r"NVIDIA H20($|[-\s])")
 
 
 class CudaArch(DeviceArch):
@@ -46,3 +51,8 @@ class CudaArch(DeviceArch):
     @property
     def supports_cluster(self) -> bool:
         return self.major >= 9
+
+    @cached_property
+    def is_h20(self) -> bool:
+        """Whether this is an H20-family SM90 GPU (H20 / H20-3e, not H200)."""
+        return self.is_sm(9, 0) and bool(_H20_NAME.match(self.name))

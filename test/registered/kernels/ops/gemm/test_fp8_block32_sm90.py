@@ -9,7 +9,6 @@ from sglang.kernels.ops.gemm.fp8_block32_sm90 import (
     _fp8_block32_splitk_reduce_kernel,
     _fp8_block32_swapab_wgmma_kernel,
     fp8_block32_sm90_gemm,
-    is_h20_sm90,
     use_fp8_block32_sm90_gemm,
 )
 from sglang.kernels.ops.gemm.fp8_kernel import w8a8_block_fp8_matmul_triton
@@ -270,13 +269,36 @@ class TestFp8Block32Sm90Gemm(CustomTestCase):
                 out[row : row + 1], ref_row, rtol=2e-2, atol=2e-2
             )
 
+    def test_batch_invariant_mode_is_invariant_across_m(self):
+        from unittest.mock import patch
+
+        from sglang.kernels.ops.gemm import fp8_kernel
+
+        # Construct cancelling K-groups where split-K=2 (M=16) vs split-K=1 (M=128)
+        # would otherwise produce different outputs; standalone batch-invariant mode
+        # must route to the single-accumulator fallback and match bit-for-bit.
+        n, k = 1024, 288
+        a_16, b, a_s_16, b_s = _make_block32_inputs(16, n, k, seed=940)
+        a_128 = torch.cat([a_16, a_16.repeat(7, 1)], dim=0)
+        a_s_128 = torch.cat([a_s_16, a_s_16.repeat(7, 1)], dim=0)
+        with patch.object(
+            fp8_kernel, "is_batch_invariant_mode_enabled", return_value=True
+        ):
+            out_16 = w8a8_block_fp8_matmul_triton(
+                a_16, b, a_s_16, b_s, [32, 32], output_dtype=torch.bfloat16
+            )
+            out_128 = w8a8_block_fp8_matmul_triton(
+                a_128, b, a_s_128, b_s, [32, 32], output_dtype=torch.bfloat16
+            )
+        torch.testing.assert_close(out_16, out_128[:16], rtol=0, atol=0)
+
     def test_deepgemm_hybrid_linear_matches_deepgemm_on_h20(self):
         from unittest.mock import patch
 
         from sglang.srt.layers import deep_gemm_wrapper
         from sglang.srt.layers.quantization import fp8_utils
 
-        if not (deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and is_h20_sm90()):
+        if not (deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and current_arch().is_h20):
             self.skipTest("Requires H20 with JIT DeepGEMM enabled")
 
         cases = [
@@ -329,6 +351,24 @@ class TestFp8Block32Sm90Gemm(CustomTestCase):
                         x, b, [32, 32], b_s, bias=bias, act_scale_ue8m0=ue8m0
                     )
                 torch.testing.assert_close(out_hybrid, out_dg, rtol=2e-2, atol=2e-2)
+
+        # K == 32 with tiny inputs (< eps=1e-10) and act_scale_ue8m0=False must keep
+        # group-quant's 1e-10 floor (matching DeepGEMM output == 0 rather than 32).
+        x_tiny = torch.full((4, 32), 2.0**-55, dtype=torch.bfloat16, device="cuda")
+        b_ones = torch.ones((64, 32), dtype=torch.float32, device="cuda").to(
+            torch.float8_e4m3fn
+        )
+        b_s_large = torch.full((2, 1), 2.0**55, dtype=torch.float32, device="cuda")
+        out_tiny_hyb = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
+            x_tiny, b_ones, [32, 32], b_s_large, act_scale_ue8m0=False
+        )
+        with patch.object(
+            fp8_utils, "_use_fp8_block32_sm90_hybrid", return_value=False
+        ):
+            out_tiny_dg = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
+                x_tiny, b_ones, [32, 32], b_s_large, act_scale_ue8m0=False
+            )
+        torch.testing.assert_close(out_tiny_hyb, out_tiny_dg, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

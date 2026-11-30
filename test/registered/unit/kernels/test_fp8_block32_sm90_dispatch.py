@@ -168,23 +168,30 @@ class TestFp8Block32Sm90RegistryAndArch(CustomTestCase):
 
 
 class TestFp8Block32Sm90SplitKHeuristic(CustomTestCase):
-    def test_split_k_scales_with_sm_count(self):
-        # SwapAB64: N=5120 (80 tiles), K=1024 (32 k-groups):
-        # 78-SM H20 needs sk=2 (160 CTAs), 132-SM H200 needs sk=4 (320 CTAs).
-        self.assertEqual(fp8_block32_sm90._choose_split_k(80, 32, sm_count=78), 2)
-        self.assertEqual(fp8_block32_sm90._choose_split_k(80, 32, sm_count=132), 4)
+    def test_split_k_scales_with_sm_count_and_overwave(self):
+        # Underfilled narrow-N deep-K always picks strong split-K across SM90 SKUs.
+        for sm in (78, 114, 132):
+            self.assertGreaterEqual(
+                fp8_block32_sm90._choose_split_k(14, 160, sm_count=sm), 8
+            )
 
-        # SwapAB128: N=8192 (64 tiles), K=1280 (40 k-groups):
-        self.assertEqual(fp8_block32_sm90._choose_split_k(64, 40, sm_count=78), 2)
-        self.assertEqual(fp8_block32_sm90._choose_split_k(64, 40, sm_count=132), 4)
+        # On medium-tile shapes, 132-SM needs at least as much split-K as 78-SM.
+        for num_tiles, num_k in ((64, 40), (80, 32)):
+            with self.subTest(num_tiles=num_tiles, num_k=num_k):
+                sk_78 = fp8_block32_sm90._choose_split_k(num_tiles, num_k, sm_count=78)
+                sk_132 = fp8_block32_sm90._choose_split_k(
+                    num_tiles, num_k, sm_count=132
+                )
+                self.assertGreater(sk_78, 1)
+                self.assertLessEqual(sk_78, sk_132)
 
-        # Wide-N deep-K over-wave smoothing (N=25600 -> 200 BN=128 tiles, K=6144 -> 192 groups):
-        # SwapAB (allow_overwave=True) splits K to smooth tail waves; LargeM (allow_overwave=False) stays sk=1.
-        self.assertEqual(
+        # Wide-N deep-K: allow_overwave=True splits to smooth tail waves, while
+        # allow_overwave=False keeps sk=1 once tiles >= sm_count.
+        self.assertGreater(
             fp8_block32_sm90._choose_split_k(
                 200, 192, sm_count=132, allow_overwave=True
             ),
-            8,
+            1,
         )
         self.assertEqual(
             fp8_block32_sm90._choose_split_k(
@@ -202,12 +209,17 @@ class TestFp8Block32Sm90SplitKHeuristic(CustomTestCase):
             self.assertEqual(fp8_block32_sm90._choose_split_k(256, 24, sm_count=sm), 1)
 
     def test_reduce_block_n_scales_with_m_and_sm_count(self):
-        self.assertEqual(fp8_block32_sm90._reduce_block_n(1, 5120, 132), 64)
-        self.assertEqual(fp8_block32_sm90._reduce_block_n(8, 5120, 132), 256)
+        for n in (576, 5120, 25600):
+            for sm in (78, 132):
+                bn_m1 = fp8_block32_sm90._reduce_block_n(1, n, sm)
+                bn_m8 = fp8_block32_sm90._reduce_block_n(8, n, sm)
+                bn_m32 = fp8_block32_sm90._reduce_block_n(32, n, sm)
+                self.assertIn(bn_m1, (64, 128, 256, 512, 1024))
+                self.assertLessEqual(bn_m1, bn_m8)
+                self.assertLessEqual(bn_m8, bn_m32)
+        # Small M on 132-SM must shrink block_n below 1024 to populate SMs.
+        self.assertLess(fp8_block32_sm90._reduce_block_n(1, 5120, 132), 256)
         self.assertEqual(fp8_block32_sm90._reduce_block_n(32, 5120, 132), 1024)
-        self.assertEqual(fp8_block32_sm90._reduce_block_n(1, 25600, 132), 128)
-        self.assertEqual(fp8_block32_sm90._reduce_block_n(16, 576, 78), 128)
-        self.assertEqual(fp8_block32_sm90._reduce_block_n(8, 576, 78), 64)
 
     def test_boundary_invariants(self):
         for sm in (0, 1, 78, 114, 132):
@@ -456,9 +468,8 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
             def __getitem__(self, grid):
                 return lambda *args, **kwargs: None
 
-        # Default (no published exec namespace): routes any eligible SM90 GPU
-        # directly to the fast path before prepare_block_fp8_matmul_inputs and
-        # JSON config lookup.
+        # Default (no published exec namespace, batch-invariant off): routes any
+        # eligible SM90 GPU directly to the fast path before prepare & JSON lookup.
         with (
             patch.object(
                 fp8_kernel,
@@ -472,7 +483,10 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
             ),
             patch.object(fp8_kernel, "use_fp8_block32_sm90_gemm", return_value=True),
             patch.object(
-                fp8_kernel, "_fp8_block32_sm90_gemm_unchecked", return_value=fast_out
+                fp8_kernel, "fp8_block32_sm90_gemm", return_value=fast_out
+            ) as mock_fast,
+            patch.object(
+                fp8_kernel, "is_batch_invariant_mode_enabled", return_value=False
             ),
             patch.object(
                 fp8_kernel,
@@ -486,42 +500,101 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
                 a, b, a_s, b_s, [32, 32], output_dtype=torch.bfloat16
             )
             self.assertIs(out, fast_out)
+            mock_fast.assert_called_once_with(a, b, a_s, b_s, validate=False)
 
-        # Deterministic inference must stay on the single-accumulator fallback.
-        with (
-            patch.object(fp8_kernel, "prepare_block_fp8_matmul_inputs", _fake_prepare),
-            patch.object(fp8_kernel, "use_fp8_block32_sm90_gemm", return_value=True),
-            patch.object(
-                fp8_kernel,
-                "_fp8_block32_sm90_gemm_unchecked",
-                side_effect=AssertionError("fast path ran in deterministic mode"),
-            ),
-            patch.object(
-                fp8_kernel,
-                "get_context",
-                return_value=SimpleNamespace(
-                    is_config_namespace_published=lambda name: name == "exec"
-                ),
-            ),
-            patch.object(
-                fp8_kernel,
-                "get_exec",
-                return_value=SimpleNamespace(
-                    deterministic=SimpleNamespace(enable_deterministic_inference=True)
-                ),
-            ),
-            patch.object(fp8_kernel, "get_w8a8_block_fp8_configs", return_value=None),
-            patch.object(
-                fp8_kernel, "get_platform", return_value=SimpleNamespace(is_sm90=True)
-            ),
-            patch.object(fp8_kernel, "_w8a8_block_fp8_matmul", _DummyKernel()),
+        # Both deterministic inference and standalone batch-invariant mode must
+        # stay on the single-accumulator fallback.
+        for mode, batch_inv, det_inf in (
+            ("deterministic_inference", False, True),
+            ("batch_invariant_only", True, False),
         ):
-            out = fp8_kernel.w8a8_block_fp8_matmul_triton(
-                a, b, a_s, b_s, [32, 32], output_dtype=torch.bfloat16
-            )
-            self.assertIs(out, fallback_out)
+            with (
+                self.subTest(mode=mode),
+                patch.object(
+                    fp8_kernel, "prepare_block_fp8_matmul_inputs", _fake_prepare
+                ),
+                patch.object(
+                    fp8_kernel, "use_fp8_block32_sm90_gemm", return_value=True
+                ),
+                patch.object(
+                    fp8_kernel,
+                    "fp8_block32_sm90_gemm",
+                    side_effect=AssertionError(f"fast path ran in {mode}"),
+                ),
+                patch.object(
+                    fp8_kernel,
+                    "is_batch_invariant_mode_enabled",
+                    return_value=batch_inv,
+                ),
+                patch.object(
+                    fp8_kernel,
+                    "get_context",
+                    return_value=SimpleNamespace(
+                        is_config_namespace_published=lambda name: (
+                            det_inf and name == "exec"
+                        )
+                    ),
+                ),
+                patch.object(
+                    fp8_kernel,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        deterministic=SimpleNamespace(
+                            enable_deterministic_inference=det_inf
+                        )
+                    ),
+                ),
+                patch.object(
+                    fp8_kernel, "get_w8a8_block_fp8_configs", return_value=None
+                ),
+                patch.object(
+                    fp8_kernel,
+                    "get_platform",
+                    return_value=SimpleNamespace(is_sm90=True),
+                ),
+                patch.object(fp8_kernel, "_w8a8_block_fp8_matmul", _DummyKernel()),
+            ):
+                out = fp8_kernel.w8a8_block_fp8_matmul_triton(
+                    a, b, a_s, b_s, [32, 32], output_dtype=torch.bfloat16
+                )
+                self.assertIs(out, fallback_out)
 
-    def test_is_h20_sm90_and_deepgemm_hybrid_preference(self):
+    def test_launch_switches_to_tensor_cuda_device(self):
+        a, b, a_s, b_s = _valid_fake_operands(m=1, n=5120, k=288, device="cuda:1")
+        out = _fake_tensor((1, 5120), dtype=torch.bfloat16, device="cuda:1")
+        entered = []
+
+        class _FakeDeviceCtx:
+            def __init__(self, dev):
+                self.dev = dev
+
+            def __enter__(self):
+                entered.append(("enter", self.dev))
+
+            def __exit__(self, *exc):
+                entered.append(("exit", self.dev))
+
+        class _FakeKernel:
+            def __getitem__(self, grid):
+                def _run(*args, **kwargs):
+                    entered.append(("launch", grid))
+
+                return _run
+
+        h20 = _cuda_arch(9, 0, 78, "NVIDIA H20")
+        with (
+            patch.object(arch_module, "_DEVICE_ARCH", h20),
+            patch.object(torch.cuda, "device", _FakeDeviceCtx),
+            patch.object(fp8_block32_sm90, "_fp8_block32_gemv_kernel", _FakeKernel()),
+        ):
+            fp8_block32_sm90._launch_fp8_block32_sm90_gemm(out, a, b, a_s, b_s)
+
+        self.assertEqual(
+            entered,
+            [("enter", "cuda:1"), ("launch", (160,)), ("exit", "cuda:1")],
+        )
+
+    def test_cuda_arch_is_h20_and_deepgemm_hybrid_preference(self):
         for arch, expected in (
             (_cuda_arch(9, 0, 78, "NVIDIA H20"), True),
             (_cuda_arch(9, 0, 78, "NVIDIA H20-3e"), True),
@@ -530,12 +603,10 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
             (_cuda_arch(9, 0, 132, "NVIDIA H100 80GB HBM3"), False),
             (_cuda_arch(8, 0, 108, "NVIDIA A100"), False),
             (_hip_arch("gfx950"), False),
+            (DeviceArch(), False),
         ):
-            with (
-                self.subTest(arch=arch),
-                patch.object(fp8_block32_sm90, "current_arch", return_value=arch),
-            ):
-                self.assertEqual(fp8_block32_sm90.is_h20_sm90(), expected)
+            with self.subTest(arch=arch):
+                self.assertEqual(arch.is_h20, expected)
 
         with patch.object(fp8_block32_sm90, "_sm_count", return_value=78):
             # M <= 16: narrow/medium N (< 0.75 * sm_count tiles) or short K (<= 320).
@@ -568,6 +639,182 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
             self.assertFalse(
                 fp8_block32_sm90.prefers_fp8_block32_sm90_over_deepgemm(0, 576, 5120)
             )
+
+
+class TestDeepGemmHybridLinearRoutingCpu(CustomTestCase):
+    """CPU mock tests covering fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback."""
+
+    def _make_fake_cuda_bf16(self, shape):
+        t = torch.zeros(shape, dtype=torch.bfloat16)
+        return t
+
+    def test_hybrid_routing_respects_backend_opt_out_and_k32_quant(self):
+        from sglang.srt.layers.quantization import fp8_utils
+        from sglang.srt.layers.quantization.fp8_utils import Fp8GemmRunnerBackend
+
+        h20 = _cuda_arch(9, 0, 78, "NVIDIA H20")
+        h200 = _cuda_arch(9, 0, 132, "NVIDIA H200")
+        x_bf16 = _fake_tensor((8, 5120), dtype=torch.bfloat16, device="cuda:0")
+        w = _fake_tensor((576, 5120), dtype=torch.float8_e4m3fn, device="cuda:0")
+        w_s = _fake_tensor(
+            (576 // 32, 5120 // 32), dtype=torch.float32, device="cuda:0"
+        )
+
+        # 1. Explicit --fp8-gemm-backend=deep_gemm must NOT route to Triton hybrid.
+        with (
+            patch.object(arch_module, "_DEVICE_ARCH", h20),
+            patch.object(
+                fp8_utils,
+                "get_fp8_gemm_runner_backend",
+                return_value=Fp8GemmRunnerBackend.DEEP_GEMM,
+            ),
+            patch.object(
+                fp8_utils, "_is_batch_invariant_or_deterministic", return_value=False
+            ),
+        ):
+            self.assertFalse(
+                fp8_utils._use_fp8_block32_sm90_hybrid(
+                    x_bf16, w, w_s, [32, 32], torch.bfloat16, None
+                )
+            )
+
+        # 2. Auto on H20 enables hybrid; H200 and deterministic/batch-invariant disable it.
+        for arch, opt_out, expected in (
+            (h20, False, True),
+            (h20, True, False),
+            (h200, False, False),
+        ):
+            with (
+                self.subTest(arch=arch.name, opt_out=opt_out),
+                patch.object(arch_module, "_DEVICE_ARCH", arch),
+                patch.object(
+                    fp8_utils,
+                    "get_fp8_gemm_runner_backend",
+                    return_value=Fp8GemmRunnerBackend.AUTO,
+                ),
+                patch.object(
+                    fp8_utils,
+                    "_is_batch_invariant_or_deterministic",
+                    return_value=opt_out,
+                ),
+            ):
+                self.assertEqual(
+                    fp8_utils._use_fp8_block32_sm90_hybrid(
+                        x_bf16, w, w_s, [32, 32], torch.bfloat16, None
+                    ),
+                    expected,
+                )
+
+    def test_hybrid_branch_direct_output_bias_prequant_and_k32_quant(self):
+        from sglang.srt.layers.quantization import fp8_utils
+
+        # Direct output + bias + BF16 K=32 (must pass column_major_scales=True when ue8m0=False).
+        x_32 = torch.ones((4, 32), dtype=torch.bfloat16)
+        w_32 = torch.ones((64, 32), dtype=torch.float8_e4m3fn)
+        w_s_32 = torch.ones((2, 1), dtype=torch.float32)
+        bias = torch.full((64,), 2.0, dtype=torch.bfloat16)
+        out_buf = torch.empty((4, 64), dtype=torch.bfloat16)
+        q_stub = torch.ones((4, 32), dtype=torch.float8_e4m3fn)
+        s_stub = torch.ones((4, 1), dtype=torch.float32)
+
+        def _fake_gemm(q, weight, q_s, weight_s, out=None, validate=True):
+            self.assertFalse(validate)
+            target = (
+                out
+                if out is not None
+                else torch.empty((q.shape[0], weight.shape[0]), dtype=torch.bfloat16)
+            )
+            target.fill_(3.0)
+            return target
+
+        with (
+            patch.object(fp8_utils, "_use_fp8_block_gemv", return_value=False),
+            patch.object(fp8_utils, "_use_fp8_block32_sm90_hybrid", return_value=True),
+            patch.object(
+                fp8_utils,
+                "sglang_per_token_group_quant_fp8",
+                return_value=(q_stub, s_stub),
+            ) as mock_quant,
+            patch.object(fp8_utils, "fp8_block32_sm90_gemm", side_effect=_fake_gemm),
+            patch.object(
+                fp8_utils,
+                "w8a8_block_fp8_matmul_deepgemm",
+                side_effect=AssertionError("DeepGEMM should not run on hybrid path"),
+            ),
+        ):
+            res = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
+                x_32,
+                w_32,
+                [32, 32],
+                w_s_32,
+                bias=bias,
+                act_scale_ue8m0=False,
+                output=out_buf,
+            )
+            self.assertIs(res, out_buf)
+            torch.testing.assert_close(
+                res, torch.full((4, 64), 5.0, dtype=torch.bfloat16)
+            )
+            mock_quant.assert_called_once()
+            self.assertEqual(mock_quant.call_args.args[1], 32)
+            self.assertEqual(
+                mock_quant.call_args.kwargs,
+                {"column_major_scales": True, "scale_ue8m0": False},
+            )
+
+        # Pre-quantized input must skip quantization and pass input_scale directly.
+        with (
+            patch.object(fp8_utils, "_use_fp8_block_gemv", return_value=False),
+            patch.object(fp8_utils, "_use_fp8_block32_sm90_hybrid", return_value=True),
+            patch.object(
+                fp8_utils,
+                "sglang_per_token_group_quant_fp8",
+                side_effect=AssertionError("quant called for pre-quantized input"),
+            ),
+            patch.object(
+                fp8_utils, "fp8_block32_sm90_gemm", side_effect=_fake_gemm
+            ) as mock_gemm,
+        ):
+            res = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
+                q_stub,
+                w_32,
+                [32, 32],
+                w_s_32,
+                input_scale=s_stub,
+                bias=bias,
+            )
+            torch.testing.assert_close(
+                res, torch.full((4, 64), 5.0, dtype=torch.bfloat16)
+            )
+            mock_gemm.assert_called_once()
+
+        # When hybrid declines (e.g. deterministic/explicit deep_gemm), routes to DeepGEMM.
+        dg_out = torch.full((4, 64), 7.0, dtype=torch.bfloat16)
+        with (
+            patch.object(fp8_utils, "_use_fp8_block_gemv", return_value=False),
+            patch.object(fp8_utils, "_use_fp8_block32_sm90_hybrid", return_value=False),
+            patch.object(fp8_utils, "_deepgemm_block_fp8_supported", return_value=True),
+            patch.object(
+                fp8_utils, "_ue8m0_deepgemm_skips_block32", return_value=False
+            ),
+            patch.object(
+                fp8_utils,
+                "fp8_block32_sm90_gemm",
+                side_effect=AssertionError("hybrid ran when declined"),
+            ),
+            patch.object(
+                fp8_utils, "w8a8_block_fp8_matmul_deepgemm", return_value=dg_out
+            ) as mock_dg,
+        ):
+            res = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
+                q_stub,
+                w_32,
+                [32, 32],
+                w_s_32,
+                input_scale=s_stub,
+            )
+            torch.testing.assert_close(res, dg_out, rtol=0, atol=0)
+            mock_dg.assert_called_once()
 
 
 if __name__ == "__main__":

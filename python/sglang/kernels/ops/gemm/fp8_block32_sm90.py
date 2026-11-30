@@ -34,7 +34,6 @@ H100 PCIe, 132-SM H100/H200 SXM):
 from __future__ import annotations
 
 import math
-import re
 from typing import Optional, Sequence
 
 import torch
@@ -45,7 +44,6 @@ from sglang.kernels.arch import current_arch
 from sglang.srt.utils.custom_op import register_custom_op
 
 _SPLIT_K_CANDIDATES = (1, 2, 4, 8, 16)
-_H20_NAME = re.compile(r"NVIDIA H20($|[-\s])")
 
 
 @triton.jit
@@ -236,6 +234,9 @@ def _fp8_block32_swapab_wgmma_kernel(
                 )
                 a_scale = tl.load(a_scale_row_ptrs + k_group, mask=m_mask, other=0.0)
             dot = tl.dot(b_tile, tl.trans(a_tile))
+            # Pre-combine 1D block scales (b_scale * a_scale) before multiplying
+            # the 2D accumulator tile to cut FP32 FMULs by 2x-8x (assumes FP8
+            # model scale products stay within finite FP32 range).
             scale_group_0 = tl.load(b_scale_row_ptr_0 + k_group) * a_scale
             scale_group_1 = tl.load(b_scale_row_ptr_1 + k_group) * a_scale
             if BLOCK_N == 128:
@@ -429,12 +430,6 @@ def _sm_count() -> int:
     return current_arch().num_sms
 
 
-def is_h20_sm90() -> bool:
-    """Whether the current GPU is an H20-family SM90 part (H20 / H20-3e, not H200)."""
-    arch = current_arch()
-    return arch.is_sm(9, 0) and bool(_H20_NAME.match(arch.name))
-
-
 def prefers_fp8_block32_sm90_over_deepgemm(m: int, n: int, k: int) -> bool:
     """Whether the SM90 Triton block-32x32 kernel beats DeepGEMM on H20.
 
@@ -512,6 +507,17 @@ def _choose_split_k(
     (78-SM H20/H20-3e, 114-SM H100 PCIe, 132-SM H100/H200 SXM). Balances
     straggler SM wave quantization, resident CTA occupancy (~2 CTAs/SM),
     exact 2x K-unrolling divisibility, and split-K reduction overhead.
+
+    Cost-model weights are empirically calibrated across 78-SM H20 and 132-SM
+    SM90 block-32x32 LLM projections (``N in [512, 25600]``, ``K in [288, 6144]``):
+      - ``0.45 * sm_waves + 0.55 * avg_waves``: blends worst-case tail-wave
+        quantization with mean SM work.
+      - ``unroll_factor = 1.12``: penalizes split factors that disable
+        ``EXACT_EVEN_K`` 2x K-group unrolling.
+      - ``1.2 + 0.15 * split_k``: models fixed reduction launch latency plus
+        linear split-K partial-buffer bandwidth overhead.
+      - ``2.5`` underfill penalty: encourages reaching ``2 * sm_count`` resident
+        CTAs when enough K groups exist.
     """
     if num_k_groups <= 1 or sm_count <= 0:
         return 1
@@ -569,15 +575,13 @@ def _choose_split_k(
     return best_split_k
 
 
-def use_fp8_block32_sm90_gemm(
-    A: torch.Tensor,
-    B: torch.Tensor,
-    As: torch.Tensor,
-    Bs: torch.Tensor,
+def supports_fp8_block32_sm90_weight(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
     block_size: Sequence[int],
     output_dtype: torch.dtype,
 ) -> bool:
-    """Return whether the SM90 block-32x32 FP8 Triton fast path applies."""
+    """Return whether weight/scale tensors and output dtype satisfy the SM90 block-32x32 contract."""
     if not current_arch().is_sm(9, 0):
         return False
     if (
@@ -588,39 +592,58 @@ def use_fp8_block32_sm90_gemm(
     ):
         return False
     if not (
-        A.is_cuda
-        and B.is_cuda
-        and As.is_cuda
-        and Bs.is_cuda
-        and A.device == B.device == As.device == Bs.device
-        and A.dtype == torch.float8_e4m3fn
-        and B.dtype == torch.float8_e4m3fn
-        and As.dtype == torch.float32
-        and Bs.dtype == torch.float32
-        and A.ndim == 2
-        and B.ndim == 2
-        and As.ndim == 2
-        and Bs.ndim == 2
+        weight.is_cuda
+        and weight_scale.is_cuda
+        and weight.device == weight_scale.device
+        and weight.dtype == torch.float8_e4m3fn
+        and weight_scale.dtype == torch.float32
+        and weight.ndim == 2
+        and weight_scale.ndim == 2
+        and weight.is_contiguous()
     ):
         return False
-    m, k = A.shape
-    n, weight_k = B.shape
+    n, k = weight.shape
     return (
-        k == weight_k
-        and k > 0
+        k > 0
         and k % 32 == 0
         and n > 0
         and n % 64 == 0
+        and weight_scale.shape == (n // 32, k // 32)
+        and weight_scale.stride(0) >= 0
+        and (weight_scale.stride(1) == 1 or weight_scale.shape[1] == 1)
+    )
+
+
+def use_fp8_block32_sm90_gemm(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    block_size: Sequence[int],
+    output_dtype: torch.dtype,
+) -> bool:
+    """Return whether the SM90 block-32x32 FP8 Triton fast path applies."""
+    if not supports_fp8_block32_sm90_weight(B, Bs, block_size, output_dtype):
+        return False
+    if not (
+        A.is_cuda
+        and As.is_cuda
+        and A.device == B.device == As.device
+        and A.dtype == torch.float8_e4m3fn
+        and As.dtype == torch.float32
+        and A.ndim == 2
+        and As.ndim == 2
+    ):
+        return False
+    m, k = A.shape
+    return (
+        k == B.shape[1]
         and A.stride(1) == 1
         and A.stride(0) >= 0
         and A.stride(0) % 32 == 0
-        and B.is_contiguous()
         and As.stride(0) >= 0
         and (As.stride(1) == 1 or As.shape[1] == 1)
-        and Bs.stride(0) >= 0
-        and (Bs.stride(1) == 1 or Bs.shape[1] == 1)
         and As.shape == (m, k // 32)
-        and Bs.shape == (n // 32, k // 32)
     )
 
 
@@ -638,147 +661,148 @@ def _launch_fp8_block32_sm90_gemm(
     num_k_groups = k // 32
     sm_count = _sm_count()
 
-    if (
-        is_h20_sm90()
-        and m == 1
-        and (n // 32) >= (sm_count * 6) // 5
-        and num_k_groups <= 32
-    ):
-        _fp8_block32_gemv_kernel[(n // 32,)](
-            A,
-            B,
-            As,
-            Bs,
-            out,
-            K=k,
-            NUM_K_GROUPS=num_k_groups,
-            stride_b_scale_n=Bs.stride(0),
-            BLOCK_N=32,
-            num_warps=4,
-            num_stages=3,
-        )
-    elif m <= 32:
-        block_m = 16 if m <= 16 else 32
-        use_block_n_128 = (
-            n % 128 == 0 and num_k_groups >= 40 and (n // 128) * 16 >= sm_count
-        )
-        block_n = 128 if use_block_n_128 else 64
-        num_n_tiles = n // block_n
-        split_k = _choose_split_k(
-            num_n_tiles,
-            num_k_groups,
-            sm_count,
-            allow_overwave=True,
-            prefer_even_k_pairs=True,
-        )
-        stride_split_k = m * n
-        direct_store = split_k == 1
-        target = (
-            out
-            if direct_store
-            else torch.empty((split_k, m, n), dtype=torch.float32, device=A.device)
-        )
-        _fp8_block32_swapab_wgmma_kernel[(num_n_tiles, split_k)](
-            A,
-            B,
-            As,
-            Bs,
-            target,
-            m,
-            stride_split_k,
-            N=n,
-            K=k,
-            NUM_K_GROUPS=num_k_groups,
-            stride_a_m=A.stride(0),
-            stride_a_scale_m=As.stride(0),
-            stride_b_scale_n=Bs.stride(0),
-            SPLIT_K=split_k,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            DIRECT_STORE=direct_store,
-            EXACT_EVEN_K=(num_k_groups % (split_k * 2) == 0),
-            FULL_M=(m == block_m),
-            num_warps=4,
-            num_stages=3 if block_n == 128 else 4,
-        )
-        if not direct_store:
-            reduce_block_n = _reduce_block_n(m, n, sm_count)
-            _fp8_block32_splitk_reduce_kernel[(m, triton.cdiv(n, reduce_block_n))](
-                target,
-                out,
-                stride_split_k,
-                N=n,
-                SPLIT_K=split_k,
-                BLOCK_N=reduce_block_n,
-                num_warps=4 if reduce_block_n >= 256 else 2,
-            )
-    else:
-        block_m = 64
-        num_pid_m = triton.cdiv(m, block_m)
-        if n % 128 == 0 and (
-            num_pid_m * (n // 128) >= sm_count or (n >= 1024 and num_k_groups >= 32)
+    with torch.cuda.device(A.device):
+        if (
+            current_arch().is_h20
+            and m == 1
+            and (n // 32) >= (sm_count * 6) // 5
+            and num_k_groups <= 32
         ):
-            block_n = 128
-        elif num_k_groups <= 20 and num_pid_m * (n // 64) < (sm_count * 3) // 2:
-            block_n = 32
-        else:
-            block_n = 64
-        num_tiles = num_pid_m * (n // block_n)
-        split_k = (
-            _choose_split_k(
-                num_tiles,
+            _fp8_block32_gemv_kernel[(n // 32,)](
+                A,
+                B,
+                As,
+                Bs,
+                out,
+                K=k,
+                NUM_K_GROUPS=num_k_groups,
+                stride_b_scale_n=Bs.stride(0),
+                BLOCK_N=32,
+                num_warps=4,
+                num_stages=3,
+            )
+        elif m <= 32:
+            block_m = 16 if m <= 16 else 32
+            use_block_n_128 = (
+                n % 128 == 0 and num_k_groups >= 40 and (n // 128) * 16 >= sm_count
+            )
+            block_n = 128 if use_block_n_128 else 64
+            num_n_tiles = n // block_n
+            split_k = _choose_split_k(
+                num_n_tiles,
                 num_k_groups,
                 sm_count,
-                allow_overwave=False,
-                prefer_even_k_pairs=False,
+                allow_overwave=True,
+                prefer_even_k_pairs=True,
             )
-            if num_tiles < sm_count
-            else 1
-        )
-        stride_split_k = m * n
-        use_int64_offsets = _needs_int64_offsets(
-            A, As, Bs, m, n, k, num_k_groups, split_k, block_m
-        )
-        direct_store = split_k == 1
-        target = (
-            out
-            if direct_store
-            else torch.empty((split_k, m, n), dtype=torch.float32, device=A.device)
-        )
-        _fp8_block32_large_m_wgmma_kernel[(num_tiles, split_k)](
-            A,
-            B,
-            As,
-            Bs,
-            target,
-            m,
-            stride_split_k,
-            N=n,
-            K=k,
-            NUM_K_GROUPS=num_k_groups,
-            stride_a_m=A.stride(0),
-            stride_a_scale_m=As.stride(0),
-            stride_b_scale_n=Bs.stride(0),
-            SPLIT_K=split_k,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            GROUP_SIZE_M=32,
-            DIRECT_STORE=direct_store,
-            USE_INT64_OFFSETS=use_int64_offsets,
-            num_warps=4,
-            num_stages=3,
-        )
-        if not direct_store:
-            reduce_block_n = _reduce_block_n(m, n, sm_count)
-            _fp8_block32_splitk_reduce_kernel[(m, triton.cdiv(n, reduce_block_n))](
+            stride_split_k = m * n
+            direct_store = split_k == 1
+            target = (
+                out
+                if direct_store
+                else torch.empty((split_k, m, n), dtype=torch.float32, device=A.device)
+            )
+            _fp8_block32_swapab_wgmma_kernel[(num_n_tiles, split_k)](
+                A,
+                B,
+                As,
+                Bs,
                 target,
-                out,
+                m,
                 stride_split_k,
                 N=n,
+                K=k,
+                NUM_K_GROUPS=num_k_groups,
+                stride_a_m=A.stride(0),
+                stride_a_scale_m=As.stride(0),
+                stride_b_scale_n=Bs.stride(0),
                 SPLIT_K=split_k,
-                BLOCK_N=reduce_block_n,
-                num_warps=4 if reduce_block_n >= 256 else 2,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                DIRECT_STORE=direct_store,
+                EXACT_EVEN_K=(num_k_groups % (split_k * 2) == 0),
+                FULL_M=(m == block_m),
+                num_warps=4,
+                num_stages=3 if block_n == 128 else 4,
             )
+            if not direct_store:
+                reduce_block_n = _reduce_block_n(m, n, sm_count)
+                _fp8_block32_splitk_reduce_kernel[(m, triton.cdiv(n, reduce_block_n))](
+                    target,
+                    out,
+                    stride_split_k,
+                    N=n,
+                    SPLIT_K=split_k,
+                    BLOCK_N=reduce_block_n,
+                    num_warps=4 if reduce_block_n >= 256 else 2,
+                )
+        else:
+            block_m = 64
+            num_pid_m = triton.cdiv(m, block_m)
+            if n % 128 == 0 and (
+                num_pid_m * (n // 128) >= sm_count or (n >= 1024 and num_k_groups >= 32)
+            ):
+                block_n = 128
+            elif num_k_groups <= 20 and num_pid_m * (n // 64) < (sm_count * 3) // 2:
+                block_n = 32
+            else:
+                block_n = 64
+            num_tiles = num_pid_m * (n // block_n)
+            split_k = (
+                _choose_split_k(
+                    num_tiles,
+                    num_k_groups,
+                    sm_count,
+                    allow_overwave=False,
+                    prefer_even_k_pairs=False,
+                )
+                if num_tiles < sm_count
+                else 1
+            )
+            stride_split_k = m * n
+            use_int64_offsets = _needs_int64_offsets(
+                A, As, Bs, m, n, k, num_k_groups, split_k, block_m
+            )
+            direct_store = split_k == 1
+            target = (
+                out
+                if direct_store
+                else torch.empty((split_k, m, n), dtype=torch.float32, device=A.device)
+            )
+            _fp8_block32_large_m_wgmma_kernel[(num_tiles, split_k)](
+                A,
+                B,
+                As,
+                Bs,
+                target,
+                m,
+                stride_split_k,
+                N=n,
+                K=k,
+                NUM_K_GROUPS=num_k_groups,
+                stride_a_m=A.stride(0),
+                stride_a_scale_m=As.stride(0),
+                stride_b_scale_n=Bs.stride(0),
+                SPLIT_K=split_k,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                GROUP_SIZE_M=32,
+                DIRECT_STORE=direct_store,
+                USE_INT64_OFFSETS=use_int64_offsets,
+                num_warps=4,
+                num_stages=3,
+            )
+            if not direct_store:
+                reduce_block_n = _reduce_block_n(m, n, sm_count)
+                _fp8_block32_splitk_reduce_kernel[(m, triton.cdiv(n, reduce_block_n))](
+                    target,
+                    out,
+                    stride_split_k,
+                    N=n,
+                    SPLIT_K=split_k,
+                    BLOCK_N=reduce_block_n,
+                    num_warps=4 if reduce_block_n >= 256 else 2,
+                )
 
 
 @register_custom_op(op_name="fp8_block32_sm90_gemm", mutates_args=["out"])
@@ -792,28 +816,25 @@ def _fp8_block32_sm90_gemm_custom_op(
     _launch_fp8_block32_sm90_gemm(out, A, B, As, Bs)
 
 
-def _fp8_block32_sm90_gemm_unchecked(
-    A: torch.Tensor,
-    B: torch.Tensor,
-    As: torch.Tensor,
-    Bs: torch.Tensor,
-    out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """Fast dispatch path after eligibility has already been validated."""
-    if out is None:
-        out = A.new_empty((A.shape[0], B.shape[0]), dtype=torch.bfloat16)
-    _fp8_block32_sm90_gemm_custom_op(out, A, B, As, Bs)
-    return out
-
-
 def fp8_block32_sm90_gemm(
     A: torch.Tensor,
     B: torch.Tensor,
     As: torch.Tensor,
     Bs: torch.Tensor,
     out: Optional[torch.Tensor] = None,
+    *,
+    validate: bool = True,
 ) -> torch.Tensor:
-    """SM90 Triton GEMM for block-32x32 FP8 operands with FP32 scales -> BF16."""
+    """SM90 Triton GEMM for block-32x32 FP8 operands with FP32 scales -> BF16.
+
+    Callers that have already validated tensor shapes, dtypes, strides, and
+    device via ``use_fp8_block32_sm90_gemm`` may pass ``validate=False``.
+    """
+    if not validate:
+        if out is None:
+            out = A.new_empty((A.shape[0], B.shape[0]), dtype=torch.bfloat16)
+        _fp8_block32_sm90_gemm_custom_op(out, A, B, As, Bs)
+        return out
     if A.ndim != 2 or B.ndim != 2 or As.ndim != 2 or Bs.ndim != 2:
         raise ValueError(
             f"Expected 2D tensors, got A={A.shape}, B={B.shape}, "

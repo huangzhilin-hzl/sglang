@@ -1,17 +1,17 @@
 from __future__ import annotations
 
 import logging
-import re
 from enum import Enum
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.fp8_block32_sm90 import (
-    _fp8_block32_sm90_gemm_unchecked,
-    is_h20_sm90,
+    fp8_block32_sm90_gemm,
     prefers_fp8_block32_sm90_over_deepgemm,
+    supports_fp8_block32_sm90_weight,
     use_fp8_block32_sm90_gemm,
 )
 from sglang.kernels.ops.gemm.fp8_kernel import (
@@ -52,7 +52,6 @@ from sglang.srt.utils import (
     get_bool_env_var,
     get_cuda_version,
     get_device_capability,
-    get_device_name,
     get_device_sm,
     get_hip_version,
     is_cuda,
@@ -750,23 +749,8 @@ if get_platform().is_sm90 and is_flashinfer_available():
         pass
 
 
-# H20 is Hopper silicon cut down to 78 SMs; the next smallest Hopper SKU is the
-# 114-SM H100 PCIe and SXM H100/H200 are 132. Per byte of weights streamed that
-# leaves H20 with roughly a third of their compute, which is the whole reason a
-# narrow-M block-FP8 GEMM is compute-bound there and bandwidth-bound elsewhere.
-# Matched on the product name rather than the SM count: a MIG slice reports far
-# fewer SMs than its parent, and a sliced H100 is memory-bound like the whole
-# card, so an SM-count test would hand it a default that only helps H20.
-# "H20" is a substring of "H200", so the family needs an SKU boundary instead of
-# `"H20" in name` (as layers/attention/qsa/sparse_attn.py does): "NVIDIA H20" and
-# "NVIDIA H20-3e" match, "NVIDIA H200" does not.
-_H20_NAME = re.compile(r"NVIDIA H20($|[-\s])")
-
-
-def _h20_swapab_opt_out() -> bool:
-    """Whether an opt-in feature pins block-FP8 GEMM to one kernel for every M."""
-    if _fp8_block_gemv_enabled():
-        return True
+def _is_batch_invariant_or_deterministic() -> bool:
+    """Whether batch-invariant or deterministic mode pins GEMMs to one kernel."""
     # Deferred import: the batch-invariant helpers are read lazily everywhere else
     # in this file too (see the [32, 32] path), so do not pull them in at import.
     from sglang.srt.layers.quantization.mxfp8_input import (
@@ -781,15 +765,21 @@ def _h20_swapab_opt_out() -> bool:
         return False
 
 
+def _h20_swapab_opt_out() -> bool:
+    """Whether an opt-in feature pins block-FP8 GEMM to one kernel for every M."""
+    if _fp8_block_gemv_enabled():
+        return True
+    return _is_batch_invariant_or_deterministic()
+
+
 def _is_h20() -> bool:
-    """Whether this is an H20-family Hopper part: few SMs, compute-starved."""
-    if not get_platform().is_sm90:
-        return False
-    try:
-        name = get_device_name(torch.cuda.current_device())
-    except Exception:
-        return False
-    return bool(_H20_NAME.match(name))
+    """Whether this is an H20-family Hopper part: few SMs, compute-starved.
+
+    H20 is Hopper silicon cut down to 78 SMs (vs 114-SM H100 PCIe and 132-SM
+    SXM H100/H200), matched by SKU name rather than SM count so MIG slices of
+    bandwidth-bound H100/H200 parts are not misclassified.
+    """
+    return current_arch().is_h20
 
 
 def dispatch_w8a8_block_fp8_linear(
@@ -1853,17 +1843,6 @@ def _deepgemm_packed_input_valid(input, weight, input_scale, weight_scale) -> bo
     )
 
 
-def _is_block32_hybrid_opt_out() -> bool:
-    from sglang.srt.layers.quantization.mxfp8_input import (
-        batch_invariant_or_deterministic,
-    )
-
-    try:
-        return batch_invariant_or_deterministic()
-    except ValueError:
-        return False
-
-
 def _use_fp8_block32_sm90_hybrid(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -1873,43 +1852,27 @@ def _use_fp8_block32_sm90_hybrid(
     input_scale: Optional[torch.Tensor],
 ) -> bool:
     if not (
-        len(block_size) == 2
-        and block_size[0] == 32
-        and block_size[1] == 32
-        and output_dtype == torch.bfloat16
+        get_fp8_gemm_runner_backend().is_auto()
+        and _is_h20()
         and weight.ndim == 2
-        and is_h20_sm90()
         and prefers_fp8_block32_sm90_over_deepgemm(
             input_2d.shape[0], weight.shape[0], weight.shape[1]
         )
     ):
         return False
-    if _is_block32_hybrid_opt_out():
+    if _is_batch_invariant_or_deterministic():
         return False
     if input_scale is not None:
         return use_fp8_block32_sm90_gemm(
             input_2d, weight, input_scale, weight_scale, block_size, output_dtype
         )
-    n, k = weight.shape
     return (
-        input_2d.is_cuda
+        supports_fp8_block32_sm90_weight(weight, weight_scale, block_size, output_dtype)
+        and input_2d.is_cuda
         and input_2d.dtype == torch.bfloat16
         and input_2d.is_contiguous()
-        and weight.is_cuda
-        and weight.dtype == torch.float8_e4m3fn
-        and weight.is_contiguous()
-        and weight_scale.is_cuda
-        and weight_scale.dtype == torch.float32
-        and input_2d.device == weight.device == weight_scale.device
-        and input_2d.shape[1] == k
-        and k > 0
-        and k % 32 == 0
-        and n > 0
-        and n % 64 == 0
-        and weight_scale.ndim == 2
-        and weight_scale.shape == (n // 32, k // 32)
-        and weight_scale.stride(0) >= 0
-        and (weight_scale.stride(1) == 1 or weight_scale.shape[1] == 1)
+        and input_2d.device == weight.device
+        and input_2d.shape[1] == weight.shape[1]
     )
 
 
@@ -1967,13 +1930,19 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
         input_2d, weight, weight_scale, block_size, output_dtype, input_scale
     ):
         if input_scale is None:
+            # Keep group-quant eps=1e-10 when K == 32 and act_scale_ue8m0=False:
+            # sglang_per_token_group_quant_fp8 shortcuts K == group_size to
+            # whole-row quant unless column_major_scales or scale_ue8m0 is set.
             q_input, x_scale = sglang_per_token_group_quant_fp8(
-                input_2d, 32, scale_ue8m0=act_scale_ue8m0
+                input_2d,
+                32,
+                column_major_scales=(not act_scale_ue8m0 and input_2d.shape[1] == 32),
+                scale_ue8m0=act_scale_ue8m0,
             )
         else:
             q_input, x_scale = input_2d, input_scale
-        result = _fp8_block32_sm90_gemm_unchecked(
-            q_input, weight, x_scale, weight_scale, out=gemm_out
+        result = fp8_block32_sm90_gemm(
+            q_input, weight, x_scale, weight_scale, out=gemm_out, validate=False
         )
         if bias is not None:
             result += bias
