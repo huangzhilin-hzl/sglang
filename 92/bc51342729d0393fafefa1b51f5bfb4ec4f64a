@@ -1,0 +1,16 @@
+python/sglang/kernels/ops/quantization/fp8_kernel.py
+  h_65d95dfcbf63bf 566-573,580
+python/sglang/kernels/ops/quantization/per_token_group_quant.py
+  h_65d95dfcbf63bf 182-184,195,201
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "92bc51342729d0393fafefa1b51f5bfb4ec4f64a",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
