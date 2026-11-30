@@ -15,21 +15,25 @@ this module selects distinct kernels and split-K reduction orders by ``M``.
 Runtime dispatch splits across three ``M`` regimes using ``current_arch().num_sms``
 so wave sizing adapts across SM90 parts (e.g. 78-SM H20/H20-3e, 114-SM
 H100 PCIe, 132-SM H100/H200 SXM):
-  1. ``M == 1`` with wide ``N`` and short ``K`` (``N // 32 >= 1.2 * sm_count`` and
-     ``K // 32 <= 32``): single-pass direct-store GEMV (``BLOCK_N=32``) with
-     cache hints (avoids split-K reduction overhead on short-K wide projections).
-  2. ``1 <= M <= 16`` (all other ``M == 1`` shapes and small decode batches):
-     Swap-AB Hopper WGMMA (``B @ A^T``, ``BLOCK_N=64``, ``BLOCK_M=16``), 2x
-     K-group unrolled, with dynamic ``sm_count`` Split-K and zero-mask
-     ``EXACT_EVEN_K`` / ``FULL_M`` specializations.
-  3. ``M > 16`` (batched decode, speculative verify, and prefill): standard
-     Hopper WGMMA (``BLOCK_M=64``, ``BLOCK_N in {128, 64}``) with
+  1. ``M == 1`` on H20 with wide ``N`` and short ``K``
+     (``N // 32 >= 1.2 * sm_count`` and ``K // 32 <= 32``): single-pass
+     direct-store GEMV (``BLOCK_N=32``) with cache hints (avoids split-K
+     reduction overhead on H20 short-K wide projections; higher-SM parts like
+     H200 stay on Swap-AB WGMMA).
+  2. ``1 <= M <= 32`` (all other ``M == 1`` shapes and small/medium decode
+     batches): Swap-AB Hopper WGMMA (``B @ A^T``, ``BLOCK_M in {16, 32}``,
+     ``BLOCK_N in {64, 128}``), 2x K-group unrolled when ``EXACT_EVEN_K``,
+     with wave-aware dynamic ``sm_count`` Split-K and zero-mask ``FULL_M``
+     specializations.
+  3. ``M > 32`` (batched decode, speculative verify, and prefill): standard
+     Hopper WGMMA (``BLOCK_M=64``, ``BLOCK_N in {32, 64, 128}``) with
      ``GROUP_SIZE_M=32`` L2 swizzling and automatic Split-K when the ``(M, N)``
      tile grid is smaller than ``sm_count``.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Optional, Sequence
 
@@ -40,7 +44,7 @@ import triton.language as tl
 from sglang.kernels.arch import current_arch
 from sglang.srt.utils.custom_op import register_custom_op
 
-_SPLIT_K_CANDIDATES = (2, 3, 4, 5, 8, 16)
+_SPLIT_K_CANDIDATES = (1, 2, 4, 8, 16)
 _H20_NAME = re.compile(r"NVIDIA H20($|[-\s])")
 
 
@@ -82,7 +86,7 @@ def _fp8_block32_gemv_kernel(
 
 
 @triton.jit
-def _fp8_block32_swapab64_wgmma_kernel(
+def _fp8_block32_swapab_wgmma_kernel(
     a_ptr,
     b_ptr,
     a_scale_ptr,
@@ -98,15 +102,16 @@ def _fp8_block32_swapab64_wgmma_kernel(
     stride_b_scale_n,
     SPLIT_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
     DIRECT_STORE: tl.constexpr,
     EXACT_EVEN_K: tl.constexpr,
     FULL_M: tl.constexpr,
 ):
-    """Hopper WGMMA Swap-AB (B @ A^T) with 64-row weight tiles and 2x K unroll."""
+    """Hopper WGMMA Swap-AB (B @ A^T) with 64/128-row weight tiles and 2x K unroll."""
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
 
-    offs_n = pid_n * 64 + tl.arange(0, 64)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_m = tl.arange(0, BLOCK_M)
     offs_k = tl.arange(0, 32)
     if not FULL_M:
@@ -118,14 +123,23 @@ def _fp8_block32_swapab64_wgmma_kernel(
     b_row_ptrs = b_ptr + offs_n.to(tl.int64)[:, None] * K
     a_scale_row_ptrs = a_scale_ptr + offs_m_int64 * stride_a_scale_m
 
-    # Each 64-row B tile spans two 32-row block-scale groups (lower and upper half).
-    n_scale_group_base = pid_n.to(tl.int64) * 2
-    b_scale_lower_row_ptr = b_scale_ptr + n_scale_group_base * stride_b_scale_n
-    b_scale_upper_row_ptr = b_scale_ptr + (n_scale_group_base + 1) * stride_b_scale_n
-    offs_n_local = tl.arange(0, 64)
-    is_lower_n_half = offs_n_local[:, None] < 32
+    offs_n_local = tl.arange(0, BLOCK_N)
+    if BLOCK_N == 128:
+        n_scale_group_base = pid_n.to(tl.int64) * 4
+        b_scale_row_ptr_0 = b_scale_ptr + (n_scale_group_base + 0) * stride_b_scale_n
+        b_scale_row_ptr_1 = b_scale_ptr + (n_scale_group_base + 1) * stride_b_scale_n
+        b_scale_row_ptr_2 = b_scale_ptr + (n_scale_group_base + 2) * stride_b_scale_n
+        b_scale_row_ptr_3 = b_scale_ptr + (n_scale_group_base + 3) * stride_b_scale_n
+        is_n_lt_32 = offs_n_local[:, None] < 32
+        is_n_lt_64 = offs_n_local[:, None] < 64
+        is_n_lt_96 = offs_n_local[:, None] < 96
+    else:
+        n_scale_group_base = pid_n.to(tl.int64) * 2
+        b_scale_row_ptr_0 = b_scale_ptr + (n_scale_group_base + 0) * stride_b_scale_n
+        b_scale_row_ptr_1 = b_scale_ptr + (n_scale_group_base + 1) * stride_b_scale_n
+        is_n_lt_32 = offs_n_local[:, None] < 32
 
-    accumulator = tl.zeros((64, BLOCK_M), dtype=tl.float32)
+    accumulator = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
 
     if EXACT_EVEN_K:
         K_GROUPS_PER_SPLIT: tl.constexpr = NUM_K_GROUPS // SPLIT_K
@@ -145,8 +159,11 @@ def _fp8_block32_swapab64_wgmma_kernel(
                     a_scale_row_ptrs + k_group_0, mask=m_mask, other=0.0
                 )
             dot_0 = tl.dot(b_tile_0, tl.trans(a_tile_0))
-            b_scale_0_lower = tl.load(b_scale_lower_row_ptr + k_group_0)
-            b_scale_0_upper = tl.load(b_scale_upper_row_ptr + k_group_0)
+            b_scale_0_group_0 = tl.load(b_scale_row_ptr_0 + k_group_0)
+            b_scale_0_group_1 = tl.load(b_scale_row_ptr_1 + k_group_0)
+            if BLOCK_N == 128:
+                b_scale_0_group_2 = tl.load(b_scale_row_ptr_2 + k_group_0)
+                b_scale_0_group_3 = tl.load(b_scale_row_ptr_3 + k_group_0)
 
             k_group_1 = k_group_0 + 1
             offs_k_1 = tl.multiple_of(k_group_1 * 32, 32) + offs_k
@@ -162,96 +179,79 @@ def _fp8_block32_swapab64_wgmma_kernel(
                     a_scale_row_ptrs + k_group_1, mask=m_mask, other=0.0
                 )
             dot_1 = tl.dot(b_tile_1, tl.trans(a_tile_1))
-            b_scale_1_lower = tl.load(b_scale_lower_row_ptr + k_group_1)
-            b_scale_1_upper = tl.load(b_scale_upper_row_ptr + k_group_1)
+            b_scale_1_group_0 = tl.load(b_scale_row_ptr_0 + k_group_1)
+            b_scale_1_group_1 = tl.load(b_scale_row_ptr_1 + k_group_1)
 
             # Combine scales before multiplying the 2D accumulator (matching
             # DeepGEMM SM90) so each block-32 promotion stays a single FFMA.
-            scale_0_lower = b_scale_0_lower * a_scale_0
-            scale_0_upper = b_scale_0_upper * a_scale_0
-            accumulator += dot_0 * tl.where(
-                is_lower_n_half, scale_0_lower[None, :], scale_0_upper[None, :]
-            )
-            scale_1_lower = b_scale_1_lower * a_scale_1
-            scale_1_upper = b_scale_1_upper * a_scale_1
-            accumulator += dot_1 * tl.where(
-                is_lower_n_half, scale_1_lower[None, :], scale_1_upper[None, :]
-            )
+            scale_0_group_0 = b_scale_0_group_0 * a_scale_0
+            scale_0_group_1 = b_scale_0_group_1 * a_scale_0
+            scale_1_group_0 = b_scale_1_group_0 * a_scale_1
+            scale_1_group_1 = b_scale_1_group_1 * a_scale_1
+            if BLOCK_N == 128:
+                b_scale_1_group_2 = tl.load(b_scale_row_ptr_2 + k_group_1)
+                b_scale_1_group_3 = tl.load(b_scale_row_ptr_3 + k_group_1)
+                scale_0_lower = tl.where(
+                    is_n_lt_32, scale_0_group_0[None, :], scale_0_group_1[None, :]
+                )
+                scale_0_upper = tl.where(
+                    is_n_lt_96,
+                    (b_scale_0_group_2 * a_scale_0)[None, :],
+                    (b_scale_0_group_3 * a_scale_0)[None, :],
+                )
+                accumulator += dot_0 * tl.where(
+                    is_n_lt_64, scale_0_lower, scale_0_upper
+                )
+                scale_1_lower = tl.where(
+                    is_n_lt_32, scale_1_group_0[None, :], scale_1_group_1[None, :]
+                )
+                scale_1_upper = tl.where(
+                    is_n_lt_96,
+                    (b_scale_1_group_2 * a_scale_1)[None, :],
+                    (b_scale_1_group_3 * a_scale_1)[None, :],
+                )
+                accumulator += dot_1 * tl.where(
+                    is_n_lt_64, scale_1_lower, scale_1_upper
+                )
+            else:
+                accumulator += dot_0 * tl.where(
+                    is_n_lt_32, scale_0_group_0[None, :], scale_0_group_1[None, :]
+                )
+                accumulator += dot_1 * tl.where(
+                    is_n_lt_32, scale_1_group_0[None, :], scale_1_group_1[None, :]
+                )
     else:
         k_groups_per_split = (NUM_K_GROUPS + SPLIT_K - 1) // SPLIT_K
         k_group_start = pid_k * k_groups_per_split
         k_group_end = tl.minimum(k_group_start + k_groups_per_split, NUM_K_GROUPS)
-        k_group_count = tl.maximum(k_group_end - k_group_start, 0)
-        k_group_pairs_end = k_group_start + (k_group_count // 2) * 2
-        for k_group_0 in range(k_group_start, k_group_pairs_end, 2):
-            offs_k_0 = tl.multiple_of(k_group_0 * 32, 32) + offs_k
-            b_tile_0 = tl.load(b_row_ptrs + offs_k_0[None, :])
+        for k_group in range(k_group_start, k_group_end):
+            offs_k_group = tl.multiple_of(k_group * 32, 32) + offs_k
+            b_tile = tl.load(b_row_ptrs + offs_k_group[None, :])
             if FULL_M:
-                a_tile_0 = tl.load(a_row_ptrs + offs_k_0[None, :])
-                a_scale_0 = tl.load(a_scale_row_ptrs + k_group_0)
+                a_tile = tl.load(a_row_ptrs + offs_k_group[None, :])
+                a_scale = tl.load(a_scale_row_ptrs + k_group)
             else:
-                a_tile_0 = tl.load(
-                    a_row_ptrs + offs_k_0[None, :], mask=m_mask[:, None], other=0.0
+                a_tile = tl.load(
+                    a_row_ptrs + offs_k_group[None, :], mask=m_mask[:, None], other=0.0
                 )
-                a_scale_0 = tl.load(
-                    a_scale_row_ptrs + k_group_0, mask=m_mask, other=0.0
+                a_scale = tl.load(a_scale_row_ptrs + k_group, mask=m_mask, other=0.0)
+            dot = tl.dot(b_tile, tl.trans(a_tile))
+            scale_group_0 = tl.load(b_scale_row_ptr_0 + k_group) * a_scale
+            scale_group_1 = tl.load(b_scale_row_ptr_1 + k_group) * a_scale
+            if BLOCK_N == 128:
+                scale_group_2 = tl.load(b_scale_row_ptr_2 + k_group) * a_scale
+                scale_group_3 = tl.load(b_scale_row_ptr_3 + k_group) * a_scale
+                scale_lower = tl.where(
+                    is_n_lt_32, scale_group_0[None, :], scale_group_1[None, :]
                 )
-            dot_0 = tl.dot(b_tile_0, tl.trans(a_tile_0))
-            b_scale_0_lower = tl.load(b_scale_lower_row_ptr + k_group_0)
-            b_scale_0_upper = tl.load(b_scale_upper_row_ptr + k_group_0)
-
-            k_group_1 = k_group_0 + 1
-            offs_k_1 = tl.multiple_of(k_group_1 * 32, 32) + offs_k
-            b_tile_1 = tl.load(b_row_ptrs + offs_k_1[None, :])
-            if FULL_M:
-                a_tile_1 = tl.load(a_row_ptrs + offs_k_1[None, :])
-                a_scale_1 = tl.load(a_scale_row_ptrs + k_group_1)
+                scale_upper = tl.where(
+                    is_n_lt_96, scale_group_2[None, :], scale_group_3[None, :]
+                )
+                accumulator += dot * tl.where(is_n_lt_64, scale_lower, scale_upper)
             else:
-                a_tile_1 = tl.load(
-                    a_row_ptrs + offs_k_1[None, :], mask=m_mask[:, None], other=0.0
+                accumulator += dot * tl.where(
+                    is_n_lt_32, scale_group_0[None, :], scale_group_1[None, :]
                 )
-                a_scale_1 = tl.load(
-                    a_scale_row_ptrs + k_group_1, mask=m_mask, other=0.0
-                )
-            dot_1 = tl.dot(b_tile_1, tl.trans(a_tile_1))
-            b_scale_1_lower = tl.load(b_scale_lower_row_ptr + k_group_1)
-            b_scale_1_upper = tl.load(b_scale_upper_row_ptr + k_group_1)
-
-            # Combine scales before multiplying the 2D accumulator (matching
-            # DeepGEMM SM90) so each block-32 promotion stays a single FFMA.
-            scale_0_lower = b_scale_0_lower * a_scale_0
-            scale_0_upper = b_scale_0_upper * a_scale_0
-            accumulator += dot_0 * tl.where(
-                is_lower_n_half, scale_0_lower[None, :], scale_0_upper[None, :]
-            )
-            scale_1_lower = b_scale_1_lower * a_scale_1
-            scale_1_upper = b_scale_1_upper * a_scale_1
-            accumulator += dot_1 * tl.where(
-                is_lower_n_half, scale_1_lower[None, :], scale_1_upper[None, :]
-            )
-
-        if k_group_pairs_end < k_group_end:
-            k_group_tail = k_group_pairs_end
-            offs_k_tail = k_group_tail * 32 + offs_k
-            b_tile_tail = tl.load(b_row_ptrs + offs_k_tail[None, :])
-            if FULL_M:
-                a_tile_tail = tl.load(a_row_ptrs + offs_k_tail[None, :])
-                a_scale_tail = tl.load(a_scale_row_ptrs + k_group_tail)
-            else:
-                a_tile_tail = tl.load(
-                    a_row_ptrs + offs_k_tail[None, :], mask=m_mask[:, None], other=0.0
-                )
-                a_scale_tail = tl.load(
-                    a_scale_row_ptrs + k_group_tail, mask=m_mask, other=0.0
-                )
-            dot_tail = tl.dot(b_tile_tail, tl.trans(a_tile_tail))
-            b_scale_tail_lower = tl.load(b_scale_lower_row_ptr + k_group_tail)
-            b_scale_tail_upper = tl.load(b_scale_upper_row_ptr + k_group_tail)
-            scale_tail_lower = b_scale_tail_lower * a_scale_tail
-            scale_tail_upper = b_scale_tail_upper * a_scale_tail
-            accumulator += dot_tail * tl.where(
-                is_lower_n_half, scale_tail_lower[None, :], scale_tail_upper[None, :]
-            )
 
     out_tile = tl.trans(accumulator)
     offs_out = offs_m_int64[:, None] * N + offs_n[None, :]
@@ -385,7 +385,7 @@ def _fp8_block32_large_m_wgmma_kernel(
             accumulator += dot * tl.where(
                 offs_n_local[None, :] < 64, scale_lower_half, scale_upper_half
             )
-    else:
+    elif BLOCK_N == 64:
         n_scale_group_base = pid_n.to(tl.int64) * 2
         b_scale_row_ptr_0 = b_scale_ptr + (n_scale_group_base + 0) * stride_b_scale_n
         b_scale_row_ptr_1 = b_scale_ptr + (n_scale_group_base + 1) * stride_b_scale_n
@@ -402,6 +402,16 @@ def _fp8_block32_large_m_wgmma_kernel(
                 (a_scale * b_scale_0)[:, None],
                 (a_scale * b_scale_1)[:, None],
             )
+    else:
+        b_scale_row_ptr = b_scale_ptr + pid_n.to(tl.int64) * stride_b_scale_n
+        for k_group in range(k_group_start, k_group_end):
+            offs_k_group = k_group * 32 + offs_k
+            a_tile = tl.load(a_row_ptrs + offs_k_group[None, :])
+            b_tile = tl.load(b_row_ptrs + offs_k_group[None, :])
+            dot = tl.dot(a_tile, tl.trans(b_tile))
+            a_scale = tl.load(a_scale_row_ptrs + k_group)
+            b_scale = tl.load(b_scale_row_ptr + k_group)
+            accumulator += dot * (a_scale * b_scale)[:, None]
 
     offs_out_m = offs_m.to(tl.int64) if USE_INT64_OFFSETS else offs_m
     m_mask = offs_m < M
@@ -443,13 +453,11 @@ def prefers_fp8_block32_sm90_over_deepgemm(m: int, n: int, k: int) -> bool:
     return False
 
 
-def _reduce_block_n(n: int) -> int:
-    if n >= 4096:
-        return 1024
-    if n >= 2048:
-        return 512
-    if n >= 1024:
-        return 256
+def _reduce_block_n(m: int, n: int, sm_count: int) -> int:
+    """Pick reduction tile width so small-M split-K still launches enough CTAs."""
+    for block_n in (1024, 512, 256, 128, 64):
+        if n >= block_n and m * triton.cdiv(n, block_n) >= sm_count:
+            return block_n
     return 64
 
 
@@ -490,31 +498,73 @@ def _needs_int64_offsets(
     )
 
 
-def _choose_split_k(num_n_tiles: int, num_k_groups: int, sm_count: int) -> int:
-    """Pick a split-K factor targeting ~2 resident CTAs per SM.
+def _choose_split_k(
+    num_tiles: int,
+    num_k_groups: int,
+    sm_count: int,
+    *,
+    allow_overwave: bool = True,
+    prefer_even_k_pairs: bool = True,
+) -> int:
+    """Pick a power-of-2 split-K factor from SM wave balance and K-loop cost.
 
     Uses the runtime ``sm_count`` so wave sizing adapts across SM90 GPUs
-    (78-SM H20/H20-3e, 114-SM H100 PCIe, 132-SM H100/H200 SXM).
+    (78-SM H20/H20-3e, 114-SM H100 PCIe, 132-SM H100/H200 SXM). Balances
+    straggler SM wave quantization, resident CTA occupancy (~2 CTAs/SM),
+    exact 2x K-unrolling divisibility, and split-K reduction overhead.
     """
     if num_k_groups <= 1 or sm_count <= 0:
         return 1
-    # Once N-tiles already fill well past one SM wave, or fill one wave with
-    # short K, splitting K introduces a tail wave plus a reduction launch.
-    if num_n_tiles >= (sm_count * 6) // 5:
+    # Ultra-short K with substantial tile coverage: split-K reduction launch
+    # costs more than the small remaining wave imbalance.
+    if num_k_groups <= 12 and num_tiles >= sm_count // 2:
         return 1
-    if num_n_tiles >= sm_count and num_k_groups <= 16:
+    if not allow_overwave and num_tiles >= sm_count:
         return 1
 
-    target_ctas = 2 * sm_count
-    min_k_groups_per_split = 8 if num_n_tiles >= max(1, sm_count // 4) else 4
+    target_resident_ctas = 2 * sm_count
     best_split_k = 1
-    best_error = abs(num_n_tiles - target_ctas)
+    best_cost = float("inf")
     for split_k in _SPLIT_K_CANDIDATES:
-        if split_k > num_k_groups or num_k_groups // split_k < min_k_groups_per_split:
-            continue
-        error = abs(num_n_tiles * split_k - target_ctas)
-        if error < best_error:
-            best_error = error
+        if split_k > 1:
+            if split_k > num_k_groups or num_k_groups // split_k < 4:
+                continue
+            if num_tiles >= sm_count:
+                # Over-wave split-K only pays off on deep K to smooth tail-wave
+                # stragglers (e.g. wide-N projections on 132-SM H200).
+                if num_k_groups // split_k < 16:
+                    continue
+            else:
+                if not allow_overwave and num_tiles * split_k > 3 * sm_count:
+                    continue
+                if (
+                    allow_overwave
+                    and num_tiles * split_k > 3 * sm_count
+                    and num_k_groups // split_k < 8
+                ):
+                    continue
+        total_ctas = num_tiles * split_k
+        sm_waves = math.ceil(total_ctas / sm_count)
+        effective_waves = 0.45 * sm_waves + 0.55 * max(1.0, total_ctas / sm_count)
+        k_groups_per_split = math.ceil(num_k_groups / split_k)
+        unroll_factor = (
+            1.0
+            if (not prefer_even_k_pairs or num_k_groups % (2 * split_k) == 0)
+            else 1.12
+        )
+        reduce_overhead = 0.0 if split_k == 1 else (1.2 + 0.15 * split_k)
+        underfill_penalty = (
+            0.0
+            if total_ctas >= target_resident_ctas
+            else 2.5 * (target_resident_ctas - total_ctas) / target_resident_ctas
+        )
+        cost = (
+            effective_waves * (k_groups_per_split * unroll_factor + 0.5)
+            + reduce_overhead
+            + underfill_penalty
+        )
+        if cost < best_cost:
+            best_cost = cost
             best_split_k = split_k
     return best_split_k
 
@@ -588,7 +638,12 @@ def _launch_fp8_block32_sm90_gemm(
     num_k_groups = k // 32
     sm_count = _sm_count()
 
-    if m == 1 and (n // 32) >= (sm_count * 6) // 5 and num_k_groups <= 32:
+    if (
+        is_h20_sm90()
+        and m == 1
+        and (n // 32) >= (sm_count * 6) // 5
+        and num_k_groups <= 32
+    ):
         _fp8_block32_gemv_kernel[(n // 32,)](
             A,
             B,
@@ -602,10 +657,20 @@ def _launch_fp8_block32_sm90_gemm(
             num_warps=4,
             num_stages=3,
         )
-    elif m <= 16:
-        block_m = 16
-        num_n_tiles = n // 64
-        split_k = _choose_split_k(num_n_tiles, num_k_groups, sm_count)
+    elif m <= 32:
+        block_m = 16 if m <= 16 else 32
+        use_block_n_128 = (
+            n % 128 == 0 and num_k_groups >= 40 and (n // 128) * 16 >= sm_count
+        )
+        block_n = 128 if use_block_n_128 else 64
+        num_n_tiles = n // block_n
+        split_k = _choose_split_k(
+            num_n_tiles,
+            num_k_groups,
+            sm_count,
+            allow_overwave=True,
+            prefer_even_k_pairs=True,
+        )
         stride_split_k = m * n
         direct_store = split_k == 1
         target = (
@@ -613,7 +678,7 @@ def _launch_fp8_block32_sm90_gemm(
             if direct_store
             else torch.empty((split_k, m, n), dtype=torch.float32, device=A.device)
         )
-        _fp8_block32_swapab64_wgmma_kernel[(num_n_tiles, split_k)](
+        _fp8_block32_swapab_wgmma_kernel[(num_n_tiles, split_k)](
             A,
             B,
             As,
@@ -629,14 +694,15 @@ def _launch_fp8_block32_sm90_gemm(
             stride_b_scale_n=Bs.stride(0),
             SPLIT_K=split_k,
             BLOCK_M=block_m,
+            BLOCK_N=block_n,
             DIRECT_STORE=direct_store,
             EXACT_EVEN_K=(num_k_groups % (split_k * 2) == 0),
             FULL_M=(m == block_m),
             num_warps=4,
-            num_stages=4,
+            num_stages=3 if block_n == 128 else 4,
         )
         if not direct_store:
-            reduce_block_n = _reduce_block_n(n)
+            reduce_block_n = _reduce_block_n(m, n, sm_count)
             _fp8_block32_splitk_reduce_kernel[(m, triton.cdiv(n, reduce_block_n))](
                 target,
                 out,
@@ -649,13 +715,23 @@ def _launch_fp8_block32_sm90_gemm(
     else:
         block_m = 64
         num_pid_m = triton.cdiv(m, block_m)
-        use_block_n_128 = n % 128 == 0 and (
-            n >= 1024 or num_pid_m * (n // 128) >= sm_count
-        )
-        block_n = 128 if use_block_n_128 else 64
+        if n % 128 == 0 and (
+            num_pid_m * (n // 128) >= sm_count or (n >= 1024 and num_k_groups >= 32)
+        ):
+            block_n = 128
+        elif num_k_groups <= 20 and num_pid_m * (n // 64) < (sm_count * 3) // 2:
+            block_n = 32
+        else:
+            block_n = 64
         num_tiles = num_pid_m * (n // block_n)
         split_k = (
-            _choose_split_k(num_tiles, num_k_groups, sm_count)
+            _choose_split_k(
+                num_tiles,
+                num_k_groups,
+                sm_count,
+                allow_overwave=False,
+                prefer_even_k_pairs=False,
+            )
             if num_tiles < sm_count
             else 1
         )
@@ -693,7 +769,7 @@ def _launch_fp8_block32_sm90_gemm(
             num_stages=3,
         )
         if not direct_store:
-            reduce_block_n = _reduce_block_n(n)
+            reduce_block_n = _reduce_block_n(m, n, sm_count)
             _fp8_block32_splitk_reduce_kernel[(m, triton.cdiv(n, reduce_block_n))](
                 target,
                 out,

@@ -7,7 +7,7 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.fp8_block32_sm90 import (
     _fp8_block32_splitk_reduce_kernel,
-    _fp8_block32_swapab64_wgmma_kernel,
+    _fp8_block32_swapab_wgmma_kernel,
     fp8_block32_sm90_gemm,
     is_h20_sm90,
     use_fp8_block32_sm90_gemm,
@@ -97,15 +97,18 @@ class TestFp8Block32Sm90Gemm(CustomTestCase):
             with self.subTest(n=n, k=k, ue8m0=False):
                 self._assert_matches_ref(1, n, k, ue8m0=False, seed=idx + 100)
 
-    def test_swapab64_small_m_regimes(self):
-        # Covers FULL_M True (16, 32, 64) and False (2, 7, 17, 40),
+    def test_swapab_small_m_regimes(self):
+        # Covers BLOCK_M in {16, 32}, BLOCK_N in {64, 128}, FULL_M True and False,
         # EXACT_EVEN_K True and False, sk=1 and sk>1, and K=32.
         cases = [
             (2, 64, 32),
             (7, 576, 5120),
             (16, 1792, 5120),
             (17, 1856, 5120),
+            (24, 1792, 5120),
             (32, 4096, 1280),
+            (32, 5120, 288),
+            (32, 5120, 2048),
             (40, 5120, 1024),
             (40, 5120, 288),
             (64, 3200, 5120),
@@ -115,7 +118,7 @@ class TestFp8Block32Sm90Gemm(CustomTestCase):
             with self.subTest(m=m, n=n, k=k):
                 self._assert_matches_ref(m, n, k, ue8m0=(idx % 2 == 0), seed=idx + 200)
 
-    def test_swapab64_strided_activation_view(self):
+    def test_swapab_strided_activation_view(self):
         m, n, k, full_k = 13, 512, 1024, 1792
         a_full, _, a_s_full, _ = _make_block32_inputs(m, n, full_k, seed=301)
         _, b, _, b_s = _make_block32_inputs(m, n, k, seed=302)
@@ -131,49 +134,55 @@ class TestFp8Block32Sm90Gemm(CustomTestCase):
         ref = _ref_block32_fp8_gemm(a_view.contiguous(), b, a_s_view.contiguous(), b_s)
         torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
-    def test_swapab64_empty_trailing_split_does_not_double_count(self):
+    def test_swapab_empty_trailing_split_does_not_double_count(self):
         # NUM_K_GROUPS=5 with SPLIT_K=4 yields k_groups_per_split=2 so pid_k=3 has
         # k_group_start=6 > k_group_end=5; it must accumulate 0 instead of rereading k_group=4.
         m, n, k, split_k = 8, 128, 160, 4
         a, b, a_s, b_s = _make_block32_inputs(m, n, k, seed=401)
-        partials = torch.empty((split_k, m, n), dtype=torch.float32, device="cuda")
-        out = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
-        _fp8_block32_swapab64_wgmma_kernel[(n // 64, split_k)](
-            a,
-            b,
-            a_s,
-            b_s,
-            partials,
-            m,
-            m * n,
-            N=n,
-            K=k,
-            NUM_K_GROUPS=k // 32,
-            stride_a_m=a.stride(0),
-            stride_a_scale_m=a_s.stride(0),
-            stride_b_scale_n=b_s.stride(0),
-            SPLIT_K=split_k,
-            BLOCK_M=16,
-            DIRECT_STORE=False,
-            EXACT_EVEN_K=False,
-            FULL_M=False,
-            num_warps=4,
-            num_stages=4,
-        )
-        _fp8_block32_splitk_reduce_kernel[(m, n // 64)](
-            partials, out, m * n, N=n, SPLIT_K=split_k, BLOCK_N=64, num_warps=2
-        )
         ref = _ref_block32_fp8_gemm(a, b, a_s, b_s)
-        torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+        for block_n in (64, 128):
+            with self.subTest(block_n=block_n):
+                partials = torch.empty(
+                    (split_k, m, n), dtype=torch.float32, device="cuda"
+                )
+                out = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+                _fp8_block32_swapab_wgmma_kernel[(n // block_n, split_k)](
+                    a,
+                    b,
+                    a_s,
+                    b_s,
+                    partials,
+                    m,
+                    m * n,
+                    N=n,
+                    K=k,
+                    NUM_K_GROUPS=k // 32,
+                    stride_a_m=a.stride(0),
+                    stride_a_scale_m=a_s.stride(0),
+                    stride_b_scale_n=b_s.stride(0),
+                    SPLIT_K=split_k,
+                    BLOCK_M=16,
+                    BLOCK_N=block_n,
+                    DIRECT_STORE=False,
+                    EXACT_EVEN_K=False,
+                    FULL_M=False,
+                    num_warps=4,
+                    num_stages=3 if block_n == 128 else 4,
+                )
+                _fp8_block32_splitk_reduce_kernel[(m, n // 64)](
+                    partials, out, m * n, N=n, SPLIT_K=split_k, BLOCK_N=64, num_warps=2
+                )
+                torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
-    def test_large_m_both_block_n_and_splitk_paths(self):
-        # Covers BLOCK_N=128 (N>=1024 or high-M narrow N=512) and BLOCK_N=64,
-        # split-K when tile count < sm_count, direct store when >= sm_count,
-        # and even/odd k-groups (including K=32, K=160, K=288).
+    def test_large_m_all_block_n_and_splitk_paths(self):
+        # Covers BLOCK_N in {32, 64, 128}, split-K when tile count < sm_count,
+        # direct store when >= sm_count, and even/odd k-groups (K=32, 160, 288, 576).
         cases = [
+            (64, 5120, 288),
             (65, 64, 32),
             (96, 576, 5120),
             (128, 512, 160),
+            (128, 5120, 576),
             (128, 1792, 5120),
             (129, 1856, 5120),
             (192, 1024, 288),
@@ -239,7 +248,9 @@ class TestFp8Block32Sm90Gemm(CustomTestCase):
         # Strided A with small numel (32769 * 32) whose final row offset is
         # 32768 * 65536 == 2**31 must select 64-bit addressing instead of wrapping.
         m, k, n, row_stride = 32769, 32, 64, 65536
-        backing = torch.zeros((m, row_stride), dtype=torch.float8_e4m3fn, device="cuda")
+        backing = torch.zeros((m, row_stride), dtype=torch.uint8, device="cuda").view(
+            torch.float8_e4m3fn
+        )
         gen = torch.Generator(device="cuda").manual_seed(901)
         vals = (
             torch.randn((m, k), dtype=torch.float32, device="cuda", generator=gen) * 0.5

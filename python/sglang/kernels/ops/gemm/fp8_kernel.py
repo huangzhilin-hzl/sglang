@@ -10,7 +10,6 @@ import triton.language as tl
 
 from sglang.kernels.ops.gemm.fp8_block32_sm90 import (
     _fp8_block32_sm90_gemm_unchecked,
-    is_h20_sm90,
     use_fp8_block32_sm90_gemm,
 )
 from sglang.srt.layers import deep_gemm_wrapper
@@ -636,20 +635,12 @@ def w8a8_block_fp8_matmul_triton(
         and get_exec().deterministic.enable_deterministic_inference
     )
 
-    # On H20, always route eligible block-32x32 BF16 matmuls directly to the
-    # SM90 kernel family before prepare_block_fp8_matmul_inputs (faster than
-    # both tuned H20 JSON configs and the generic fallback). On other SM90 SKUs
-    # (e.g. H100/H200), preserve existing per-shape tuned JSON configs and use
-    # this kernel family for shapes without a tuned config. Deterministic
-    # inference stays on the single-accumulator path so reduction order is
-    # independent of M.
-    if (
-        not deterministic
-        and use_fp8_block32_sm90_gemm(A, B, As, Bs, block_size, output_dtype)
-        and (
-            is_h20_sm90()
-            or get_w8a8_block_fp8_configs(B.shape[0], B.shape[1], 32, 32) is None
-        )
+    # Route eligible SM90 block-32x32 BF16 matmuls directly to the SM90 kernel
+    # family before prepare_block_fp8_matmul_inputs (faster than both tuned
+    # H20/H200 JSON configs and the generic fallback). Deterministic inference
+    # stays on the single-accumulator path so reduction order is independent of M.
+    if not deterministic and use_fp8_block32_sm90_gemm(
+        A, B, As, Bs, block_size, output_dtype
     ):
         return _fp8_block32_sm90_gemm_unchecked(A, B, As, Bs)
 

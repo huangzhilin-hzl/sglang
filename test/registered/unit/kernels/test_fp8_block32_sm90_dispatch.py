@@ -169,37 +169,59 @@ class TestFp8Block32Sm90RegistryAndArch(CustomTestCase):
 
 class TestFp8Block32Sm90SplitKHeuristic(CustomTestCase):
     def test_split_k_scales_with_sm_count(self):
-        # SwapAB64 (BLOCK_N=64): N=4096 (64 tiles), K=1280 (40 k-groups)
+        # SwapAB64: N=5120 (80 tiles), K=1024 (32 k-groups):
+        # 78-SM H20 needs sk=2 (160 CTAs), 132-SM H200 needs sk=4 (320 CTAs).
+        self.assertEqual(fp8_block32_sm90._choose_split_k(80, 32, sm_count=78), 2)
+        self.assertEqual(fp8_block32_sm90._choose_split_k(80, 32, sm_count=132), 4)
+
+        # SwapAB128: N=8192 (64 tiles), K=1280 (40 k-groups):
         self.assertEqual(fp8_block32_sm90._choose_split_k(64, 40, sm_count=78), 2)
         self.assertEqual(fp8_block32_sm90._choose_split_k(64, 40, sm_count=132), 4)
 
-        # SwapAB64: N=8192 (128 tiles), K=5120 (160 k-groups)
-        # 128 tiles already exceeds 1.2 * 78 on H20, but benefits from sk=2 on 132-SM H200.
-        self.assertEqual(fp8_block32_sm90._choose_split_k(128, 160, sm_count=78), 1)
-        self.assertEqual(fp8_block32_sm90._choose_split_k(128, 160, sm_count=132), 2)
+        # Wide-N deep-K over-wave smoothing (N=25600 -> 200 BN=128 tiles, K=6144 -> 192 groups):
+        # SwapAB (allow_overwave=True) splits K to smooth tail waves; LargeM (allow_overwave=False) stays sk=1.
+        self.assertEqual(
+            fp8_block32_sm90._choose_split_k(
+                200, 192, sm_count=132, allow_overwave=True
+            ),
+            8,
+        )
+        self.assertEqual(
+            fp8_block32_sm90._choose_split_k(
+                200, 192, sm_count=132, allow_overwave=False
+            ),
+            1,
+        )
 
-        # GEMV (BLOCK_N=32): N=1792 (56 tiles), K=5120 (160 k-groups)
-        self.assertEqual(fp8_block32_sm90._choose_split_k(56, 160, sm_count=78), 3)
-        self.assertEqual(fp8_block32_sm90._choose_split_k(56, 160, sm_count=114), 4)
-        self.assertEqual(fp8_block32_sm90._choose_split_k(56, 160, sm_count=132), 5)
-
-    def test_short_k_and_wide_n_stay_single_split(self):
+    def test_short_k_stays_single_split(self):
         # down_proj (N=5120 -> 80 SwapAB tiles, K=288 -> 9 k-groups): too short to split.
         for sm in (78, 114, 132):
             self.assertEqual(fp8_block32_sm90._choose_split_k(80, 9, sm_count=sm), 1)
             self.assertEqual(fp8_block32_sm90._choose_split_k(160, 9, sm_count=sm), 1)
-            # Wide N well past one wave avoids extra reduction launch.
-            self.assertEqual(fp8_block32_sm90._choose_split_k(256, 160, sm_count=sm), 1)
+            # Over-wave short/medium K stays single-split when k_groups // sk < 16.
+            self.assertEqual(fp8_block32_sm90._choose_split_k(256, 24, sm_count=sm), 1)
+
+    def test_reduce_block_n_scales_with_m_and_sm_count(self):
+        self.assertEqual(fp8_block32_sm90._reduce_block_n(1, 5120, 132), 64)
+        self.assertEqual(fp8_block32_sm90._reduce_block_n(8, 5120, 132), 256)
+        self.assertEqual(fp8_block32_sm90._reduce_block_n(32, 5120, 132), 1024)
+        self.assertEqual(fp8_block32_sm90._reduce_block_n(1, 25600, 132), 128)
+        self.assertEqual(fp8_block32_sm90._reduce_block_n(16, 576, 78), 128)
+        self.assertEqual(fp8_block32_sm90._reduce_block_n(8, 576, 78), 64)
 
     def test_boundary_invariants(self):
         for sm in (0, 1, 78, 114, 132):
-            for num_n in (1, 9, 28, 64, 80, 160):
+            for num_n in (1, 9, 28, 64, 80, 160, 200):
                 for num_k in (1, 2, 5, 9, 32, 160):
-                    sk = fp8_block32_sm90._choose_split_k(num_n, num_k, sm_count=sm)
-                    self.assertGreaterEqual(sk, 1)
-                    self.assertLessEqual(sk, num_k)
-                    if sm <= 0 or num_k <= 1:
-                        self.assertEqual(sk, 1)
+                    for allow_overwave in (False, True):
+                        sk = fp8_block32_sm90._choose_split_k(
+                            num_n, num_k, sm_count=sm, allow_overwave=allow_overwave
+                        )
+                        self.assertIn(sk, (1, 2, 4, 8, 16))
+                        self.assertGreaterEqual(sk, 1)
+                        self.assertLessEqual(sk, num_k)
+                        if sm <= 0 or num_k <= 1:
+                            self.assertEqual(sk, 1)
 
 
 class TestFp8Block32Sm90EligibilityAndValidation(CustomTestCase):
@@ -434,82 +456,21 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
             def __getitem__(self, grid):
                 return lambda *args, **kwargs: None
 
-        # Default (no published exec namespace, H20): routes to fast path before
-        # prepare_block_fp8_matmul_inputs and config lookup.
+        # Default (no published exec namespace): routes any eligible SM90 GPU
+        # directly to the fast path before prepare_block_fp8_matmul_inputs and
+        # JSON config lookup.
         with (
             patch.object(
                 fp8_kernel,
                 "prepare_block_fp8_matmul_inputs",
                 side_effect=AssertionError("redundant prepare called on fast path"),
             ),
-            patch.object(fp8_kernel, "use_fp8_block32_sm90_gemm", return_value=True),
-            patch.object(fp8_kernel, "is_h20_sm90", return_value=True),
-            patch.object(
-                fp8_kernel, "_fp8_block32_sm90_gemm_unchecked", return_value=fast_out
-            ),
             patch.object(
                 fp8_kernel,
-                "get_context",
-                return_value=SimpleNamespace(
-                    is_config_namespace_published=lambda name: False
-                ),
-            ),
-        ):
-            out = fp8_kernel.w8a8_block_fp8_matmul_triton(
-                a, b, a_s, b_s, [32, 32], output_dtype=torch.bfloat16
-            )
-            self.assertIs(out, fast_out)
-
-        # Non-H20 SM90 (e.g. H200) keeps existing per-shape tuned JSON configs,
-        # and uses the fast path when no tuned config exists.
-        tuned_cfg = {
-            16: {
-                "BLOCK_SIZE_M": 64,
-                "BLOCK_SIZE_N": 64,
-                "BLOCK_SIZE_K": 32,
-                "GROUP_SIZE_M": 32,
-                "num_warps": 4,
-                "num_stages": 3,
-            }
-        }
-        with (
-            patch.object(fp8_kernel, "prepare_block_fp8_matmul_inputs", _fake_prepare),
-            patch.object(fp8_kernel, "use_fp8_block32_sm90_gemm", return_value=True),
-            patch.object(fp8_kernel, "is_h20_sm90", return_value=False),
-            patch.object(
-                fp8_kernel,
-                "_fp8_block32_sm90_gemm_unchecked",
-                side_effect=AssertionError("overrode tuned H200 JSON config"),
-            ),
-            patch.object(
-                fp8_kernel, "get_w8a8_block_fp8_configs", return_value=tuned_cfg
-            ),
-            patch.object(
-                fp8_kernel,
-                "get_context",
-                return_value=SimpleNamespace(
-                    is_config_namespace_published=lambda name: False
-                ),
-            ),
-            patch.object(
-                fp8_kernel, "get_platform", return_value=SimpleNamespace(is_sm90=True)
-            ),
-            patch.object(fp8_kernel, "_w8a8_block_fp8_matmul", _DummyKernel()),
-        ):
-            out = fp8_kernel.w8a8_block_fp8_matmul_triton(
-                a, b, a_s, b_s, [32, 32], output_dtype=torch.bfloat16
-            )
-            self.assertIs(out, fallback_out)
-
-        with (
-            patch.object(
-                fp8_kernel,
-                "prepare_block_fp8_matmul_inputs",
-                side_effect=AssertionError("unseen H200 shape should use fast path"),
+                "get_w8a8_block_fp8_configs",
+                side_effect=AssertionError("config lookup called on SM90 fast path"),
             ),
             patch.object(fp8_kernel, "use_fp8_block32_sm90_gemm", return_value=True),
-            patch.object(fp8_kernel, "is_h20_sm90", return_value=False),
-            patch.object(fp8_kernel, "get_w8a8_block_fp8_configs", return_value=None),
             patch.object(
                 fp8_kernel, "_fp8_block32_sm90_gemm_unchecked", return_value=fast_out
             ),
@@ -530,7 +491,6 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
         with (
             patch.object(fp8_kernel, "prepare_block_fp8_matmul_inputs", _fake_prepare),
             patch.object(fp8_kernel, "use_fp8_block32_sm90_gemm", return_value=True),
-            patch.object(fp8_kernel, "is_h20_sm90", return_value=True),
             patch.object(
                 fp8_kernel,
                 "_fp8_block32_sm90_gemm_unchecked",
