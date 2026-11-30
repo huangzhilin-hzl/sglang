@@ -34,8 +34,6 @@ H100 PCIe, 132-SM H100/H200 SXM):
 from __future__ import annotations
 
 import math
-import re
-from functools import lru_cache
 from typing import Optional, Sequence
 
 import torch
@@ -44,11 +42,9 @@ import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_h20
 
 _SPLIT_K_CANDIDATES = (1, 2, 4, 8, 16)
-# "H20" is a substring of "H200", so match an explicit SKU boundary:
-# "NVIDIA H20" and "NVIDIA H20-3e" match, while "NVIDIA H200" does not.
-_H20_NAME = re.compile(r"NVIDIA H20($|[-\s])")
 
 
 @triton.jit
@@ -435,17 +431,6 @@ def _sm_count() -> int:
     return current_arch().num_sms
 
 
-@lru_cache(maxsize=8)
-def _is_h20_device_name(name: str) -> bool:
-    return bool(_H20_NAME.match(name))
-
-
-def is_h20_sm90() -> bool:
-    """Whether the current GPU is an H20-family SM90 part (H20 / H20-3e, not H200)."""
-    arch = current_arch()
-    return arch.is_sm(9, 0) and _is_h20_device_name(arch.name)
-
-
 def prefers_fp8_block32_sm90_over_deepgemm(m: int, n: int, k: int) -> bool:
     """Whether the SM90 Triton block-32x32 kernel beats DeepGEMM on H20.
 
@@ -679,7 +664,7 @@ def _launch_fp8_block32_sm90_gemm(
 
     with torch.cuda.device(A.device):
         if (
-            is_h20_sm90()
+            is_h20()
             and m == 1
             and (n // 32) >= (sm_count * 6) // 5
             and num_k_groups <= 32
@@ -843,63 +828,64 @@ def fp8_block32_sm90_gemm(
 ) -> torch.Tensor:
     """SM90 Triton GEMM for block-32x32 FP8 operands with FP32 scales -> BF16.
 
-    Callers that have already validated tensor shapes, dtypes, strides, and
-    device via ``use_fp8_block32_sm90_gemm`` may pass ``validate=False``.
+    Callers that have already validated ``A``/``B``/``As``/``Bs`` via
+    ``use_fp8_block32_sm90_gemm`` may pass ``validate=False``; caller-provided
+    ``out`` is always validated because ``use_fp8_block32_sm90_gemm`` does not
+    inspect it.
     """
-    if not validate:
-        if out is None:
-            out = A.new_empty((A.shape[0], B.shape[0]), dtype=torch.bfloat16)
-        _fp8_block32_sm90_gemm_custom_op(out, A, B, As, Bs)
-        return out
-    if A.ndim != 2 or B.ndim != 2 or As.ndim != 2 or Bs.ndim != 2:
-        raise ValueError(
-            f"Expected 2D tensors, got A={A.shape}, B={B.shape}, "
-            f"As={As.shape}, Bs={Bs.shape}"
-        )
-    m, k = A.shape
-    n, weight_k = B.shape
-    if k != weight_k or k == 0 or k % 32 != 0 or n == 0 or n % 64 != 0:
-        raise ValueError(
-            f"Unsupported shape for block-32x32 SM90 FP8 GEMM: A={A.shape}, "
-            f"B={B.shape} (require K>0 multiple of 32 and N>0 multiple of 64)"
-        )
-    if As.shape != (m, k // 32) or Bs.shape != (n // 32, k // 32):
-        raise ValueError(
-            f"Scale shape mismatch: As={As.shape}, Bs={Bs.shape} "
-            f"for A={A.shape}, B={B.shape}"
-        )
-    if not (
-        A.dtype == torch.float8_e4m3fn
-        and B.dtype == torch.float8_e4m3fn
-        and As.dtype == torch.float32
-        and Bs.dtype == torch.float32
-        and A.is_cuda
-        and A.device == B.device == As.device == Bs.device
-    ):
-        raise ValueError(
-            f"Expected same-device CUDA fp8_e4m3fn inputs and fp32 scales, got "
-            f"A=({A.dtype}, {A.device}), B=({B.dtype}, {B.device}), "
-            f"As=({As.dtype}, {As.device}), Bs=({Bs.dtype}, {Bs.device})"
-        )
-    if not _is_sm90_device(A.device):
-        raise ValueError(
-            f"fp8_block32_sm90_gemm requires an NVIDIA SM90 CUDA device, got {A.device}"
-        )
-    if not (
-        A.stride(1) == 1
-        and A.stride(0) >= 0
-        and A.stride(0) % 32 == 0
-        and B.is_contiguous()
-        and As.stride(0) >= 0
-        and (As.stride(1) == 1 or As.shape[1] == 1)
-        and Bs.stride(0) >= 0
-        and (Bs.stride(1) == 1 or Bs.shape[1] == 1)
-    ):
-        raise ValueError(
-            f"Unsupported tensor strides for block-32x32 SM90 FP8 GEMM: "
-            f"A.stride={A.stride()}, B.stride={B.stride()}, "
-            f"As.stride={As.stride()}, Bs.stride={Bs.stride()}"
-        )
+    if validate:
+        if A.ndim != 2 or B.ndim != 2 or As.ndim != 2 or Bs.ndim != 2:
+            raise ValueError(
+                f"Expected 2D tensors, got A={A.shape}, B={B.shape}, "
+                f"As={As.shape}, Bs={Bs.shape}"
+            )
+        m, k = A.shape
+        n, weight_k = B.shape
+        if k != weight_k or k == 0 or k % 32 != 0 or n == 0 or n % 64 != 0:
+            raise ValueError(
+                f"Unsupported shape for block-32x32 SM90 FP8 GEMM: A={A.shape}, "
+                f"B={B.shape} (require K>0 multiple of 32 and N>0 multiple of 64)"
+            )
+        if As.shape != (m, k // 32) or Bs.shape != (n // 32, k // 32):
+            raise ValueError(
+                f"Scale shape mismatch: As={As.shape}, Bs={Bs.shape} "
+                f"for A={A.shape}, B={B.shape}"
+            )
+        if not (
+            A.dtype == torch.float8_e4m3fn
+            and B.dtype == torch.float8_e4m3fn
+            and As.dtype == torch.float32
+            and Bs.dtype == torch.float32
+            and A.is_cuda
+            and A.device == B.device == As.device == Bs.device
+        ):
+            raise ValueError(
+                f"Expected same-device CUDA fp8_e4m3fn inputs and fp32 scales, got "
+                f"A=({A.dtype}, {A.device}), B=({B.dtype}, {B.device}), "
+                f"As=({As.dtype}, {As.device}), Bs=({Bs.dtype}, {Bs.device})"
+            )
+        if not _is_sm90_device(A.device):
+            raise ValueError(
+                f"fp8_block32_sm90_gemm requires an NVIDIA SM90 CUDA device, got {A.device}"
+            )
+        if not (
+            A.stride(1) == 1
+            and A.stride(0) >= 0
+            and A.stride(0) % 32 == 0
+            and B.is_contiguous()
+            and As.stride(0) >= 0
+            and (As.stride(1) == 1 or As.shape[1] == 1)
+            and Bs.stride(0) >= 0
+            and (Bs.stride(1) == 1 or Bs.shape[1] == 1)
+        ):
+            raise ValueError(
+                f"Unsupported tensor strides for block-32x32 SM90 FP8 GEMM: "
+                f"A.stride={A.stride()}, B.stride={B.stride()}, "
+                f"As.stride={As.stride()}, Bs.stride={Bs.stride()}"
+            )
+    else:
+        m = A.shape[0]
+        n = B.shape[0]
 
     if out is None:
         out = A.new_empty((m, n), dtype=torch.bfloat16)

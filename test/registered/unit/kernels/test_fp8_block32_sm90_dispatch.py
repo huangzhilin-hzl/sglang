@@ -559,6 +559,96 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
                 )
                 self.assertIs(out, fallback_out)
 
+        # Standalone batch-invariant mode only guards the new SM90 block-32 fast
+        # path and does not alter deterministic-only JSON config stripping on
+        # other block sizes.
+        a_128 = torch.empty((16, 128), dtype=torch.float8_e4m3fn)
+        b_128 = torch.empty((128, 128), dtype=torch.float8_e4m3fn)
+        a_s_128 = torch.empty((16, 1), dtype=torch.float32)
+        b_s_128 = torch.empty((1, 1), dtype=torch.float32)
+        json_cfg = {
+            16: {
+                "BLOCK_SIZE_M": 16,
+                "BLOCK_SIZE_N": 64,
+                "BLOCK_SIZE_K": 128,
+                "GROUP_SIZE_M": 32,
+                "SWAP_AB": True,
+                "num_warps": 4,
+                "num_stages": 3,
+            }
+        }
+        launched = []
+
+        class _TrackingKernel:
+            def __init__(self, tag):
+                self.tag = tag
+
+            def __getitem__(self, _grid):
+                def _run(*args, **kwargs):
+                    launched.append((self.tag, "SWAP_AB" in kwargs))
+
+                return _run
+
+        for mode, batch_inv, det_inf, expected_launch in (
+            ("batch_invariant_only", True, False, ("hopper", True)),
+            ("deterministic_inference", False, True, ("default", False)),
+        ):
+            launched.clear()
+            with (
+                self.subTest(block128_mode=mode),
+                patch.object(
+                    fp8_kernel, "prepare_block_fp8_matmul_inputs", _fake_prepare
+                ),
+                patch.object(
+                    fp8_kernel,
+                    "is_batch_invariant_mode_enabled",
+                    return_value=batch_inv,
+                ),
+                patch.object(
+                    fp8_kernel,
+                    "get_context",
+                    return_value=SimpleNamespace(
+                        is_config_namespace_published=lambda name: (
+                            det_inf and name == "exec"
+                        )
+                    ),
+                ),
+                patch.object(
+                    fp8_kernel,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        deterministic=SimpleNamespace(
+                            enable_deterministic_inference=det_inf
+                        )
+                    ),
+                ),
+                patch.object(
+                    fp8_kernel, "get_w8a8_block_fp8_configs", return_value=json_cfg
+                ),
+                patch.object(
+                    fp8_kernel,
+                    "get_platform",
+                    return_value=SimpleNamespace(is_sm90=True),
+                ),
+                patch.object(
+                    fp8_kernel,
+                    "_w8a8_block_fp8_matmul_hopper",
+                    _TrackingKernel("hopper"),
+                ),
+                patch.object(
+                    fp8_kernel, "_w8a8_block_fp8_matmul", _TrackingKernel("default")
+                ),
+            ):
+                fp8_kernel.w8a8_block_fp8_matmul_triton(
+                    a_128,
+                    b_128,
+                    a_s_128,
+                    b_s_128,
+                    [128, 128],
+                    output_dtype=torch.bfloat16,
+                )
+            self.assertEqual(launched, [expected_launch])
+
     def test_launch_switches_to_tensor_cuda_device(self):
         a, b, a_s, b_s = _valid_fake_operands(m=1, n=5120, k=288, device="cuda:1")
         out = _fake_tensor((1, 5120), dtype=torch.bfloat16, device="cuda:1")
@@ -584,6 +674,7 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
         h20 = _cuda_arch(9, 0, 78, "NVIDIA H20")
         with (
             patch.object(arch_module, "_DEVICE_ARCH", h20),
+            patch.object(fp8_block32_sm90, "is_h20", return_value=True),
             patch.object(torch.cuda, "device", _FakeDeviceCtx),
             patch.object(fp8_block32_sm90, "_fp8_block32_gemv_kernel", _FakeKernel()),
         ):
@@ -594,22 +685,34 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
             [("enter", "cuda:1"), ("launch", (160,)), ("exit", "cuda:1")],
         )
 
-    def test_is_h20_sm90_and_deepgemm_hybrid_preference(self):
-        for arch, expected in (
-            (_cuda_arch(9, 0, 78, "NVIDIA H20"), True),
-            (_cuda_arch(9, 0, 78, "NVIDIA H20-3e"), True),
-            (_cuda_arch(9, 0, 78, "NVIDIA H20 96GB"), True),
-            (_cuda_arch(9, 0, 132, "NVIDIA H200"), False),
-            (_cuda_arch(9, 0, 132, "NVIDIA H100 80GB HBM3"), False),
-            (_cuda_arch(8, 0, 108, "NVIDIA A100"), False),
-            (_hip_arch("gfx950"), False),
-            (DeviceArch(), False),
+    def test_is_h20_and_deepgemm_hybrid_preference(self):
+        from sglang.srt.utils import device as device_utils
+
+        for is_sm90, name, expected in (
+            (True, "NVIDIA H20", True),
+            (True, "NVIDIA H20-3e", True),
+            (True, "NVIDIA H20 96GB", True),
+            (True, "NVIDIA H200", False),
+            (True, "NVIDIA H100 80GB HBM3", False),
+            (True, None, False),
+            (False, "NVIDIA H20", False),
+            (False, "NVIDIA A100", False),
         ):
-            with (
-                self.subTest(arch=arch),
-                patch.object(arch_module, "_DEVICE_ARCH", arch),
-            ):
-                self.assertEqual(fp8_block32_sm90.is_h20_sm90(), expected)
+            device_utils.is_h20.cache_clear()
+            try:
+                with (
+                    self.subTest(is_sm90=is_sm90, name=name),
+                    patch.object(
+                        device_utils,
+                        "get_platform",
+                        return_value=SimpleNamespace(is_sm90=is_sm90),
+                    ),
+                    patch.object(torch.cuda, "current_device", return_value=0),
+                    patch.object(device_utils, "get_device_name", return_value=name),
+                ):
+                    self.assertEqual(device_utils.is_h20(), expected)
+            finally:
+                device_utils.is_h20.cache_clear()
 
         with patch.object(fp8_block32_sm90, "_sm_count", return_value=78):
             # M <= 16: narrow/medium N (< 0.75 * sm_count tiles) or short K (<= 320).
@@ -643,13 +746,49 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
                 fp8_block32_sm90.prefers_fp8_block32_sm90_over_deepgemm(0, 576, 5120)
             )
 
+    def test_validate_false_still_validates_caller_out(self):
+        a, b, a_s, b_s = _valid_fake_operands(m=8, n=64, k=32, device="cuda:0")
+        bad_outs = (
+            (
+                "non_contiguous",
+                _fake_tensor(
+                    (8, 64),
+                    dtype=torch.bfloat16,
+                    device="cuda:0",
+                    strides=(1, 8),
+                    contiguous=False,
+                ),
+            ),
+            (
+                "wrong_shape",
+                _fake_tensor((8, 128), dtype=torch.bfloat16, device="cuda:0"),
+            ),
+            (
+                "wrong_dtype",
+                _fake_tensor((8, 64), dtype=torch.float16, device="cuda:0"),
+            ),
+            (
+                "wrong_device",
+                _fake_tensor((8, 64), dtype=torch.bfloat16, device="cuda:1"),
+            ),
+        )
+        for case, bad_out in bad_outs:
+            with (
+                self.subTest(case=case),
+                patch.object(
+                    fp8_block32_sm90,
+                    "_fp8_block32_sm90_gemm_custom_op",
+                    side_effect=AssertionError(f"kernel ran with {case}"),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                fp8_block32_sm90.fp8_block32_sm90_gemm(
+                    a, b, a_s, b_s, out=bad_out, validate=False
+                )
+
 
 class TestDeepGemmHybridLinearRoutingCpu(CustomTestCase):
     """CPU mock tests covering fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback."""
-
-    def _make_fake_cuda_bf16(self, shape):
-        t = torch.zeros(shape, dtype=torch.bfloat16)
-        return t
 
     def test_hybrid_routing_respects_backend_opt_out_and_k32_quant(self):
         from sglang.srt.layers.quantization import fp8_utils
@@ -663,9 +802,32 @@ class TestDeepGemmHybridLinearRoutingCpu(CustomTestCase):
             (576 // 32, 5120 // 32), dtype=torch.float32, device="cuda:0"
         )
 
-        # 1. Explicit --fp8-gemm-backend=deep_gemm must NOT route to Triton hybrid.
+        # 1. Non-block32 (e.g. [128, 128]) must short-circuit before inspecting M
+        # so torch.compile does not specialize block-128 graphs on M thresholds.
         with (
             patch.object(arch_module, "_DEVICE_ARCH", h20),
+            patch.object(fp8_utils, "is_h20", return_value=True),
+            patch.object(
+                fp8_utils,
+                "get_fp8_gemm_runner_backend",
+                return_value=Fp8GemmRunnerBackend.AUTO,
+            ),
+            patch.object(
+                fp8_utils,
+                "prefers_fp8_block32_sm90_over_deepgemm",
+                side_effect=AssertionError("M heuristic called for block-128"),
+            ),
+        ):
+            self.assertFalse(
+                fp8_utils._use_fp8_block32_sm90_hybrid(
+                    x_bf16, w, w_s, [128, 128], torch.bfloat16, None
+                )
+            )
+
+        # 2. Explicit --fp8-gemm-backend=deep_gemm must NOT route to Triton hybrid.
+        with (
+            patch.object(arch_module, "_DEVICE_ARCH", h20),
+            patch.object(fp8_utils, "is_h20", return_value=True),
             patch.object(
                 fp8_utils,
                 "get_fp8_gemm_runner_backend",
@@ -682,14 +844,15 @@ class TestDeepGemmHybridLinearRoutingCpu(CustomTestCase):
             )
 
         # 2. Auto on H20 enables hybrid; H200 and deterministic/batch-invariant disable it.
-        for arch, opt_out, expected in (
-            (h20, False, True),
-            (h20, True, False),
-            (h200, False, False),
+        for arch, on_h20, opt_out, expected in (
+            (h20, True, False, True),
+            (h20, True, True, False),
+            (h200, False, False, False),
         ):
             with (
                 self.subTest(arch=arch.name, opt_out=opt_out),
                 patch.object(arch_module, "_DEVICE_ARCH", arch),
+                patch.object(fp8_utils, "is_h20", return_value=on_h20),
                 patch.object(
                     fp8_utils,
                     "get_fp8_gemm_runner_backend",

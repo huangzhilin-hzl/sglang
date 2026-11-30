@@ -9,7 +9,6 @@ import torch
 
 from sglang.kernels.ops.gemm.fp8_block32_sm90 import (
     fp8_block32_sm90_gemm,
-    is_h20_sm90,
     prefers_fp8_block32_sm90_over_deepgemm,
     supports_fp8_block32_sm90_weight,
     use_fp8_block32_sm90_gemm,
@@ -59,6 +58,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
+    is_h20,
     is_hip,
     is_musa,
     is_npu,
@@ -772,16 +772,6 @@ def _h20_swapab_opt_out() -> bool:
     return _is_batch_invariant_or_deterministic()
 
 
-def _is_h20() -> bool:
-    """Whether this is an H20-family Hopper part: few SMs, compute-starved.
-
-    H20 is Hopper silicon cut down to 78 SMs (vs 114-SM H100 PCIe and 132-SM
-    SXM H100/H200), matched by SKU name rather than SM count so MIG slices of
-    bandwidth-bound H100/H200 parts are not misclassified.
-    """
-    return is_h20_sm90()
-
-
 def dispatch_w8a8_block_fp8_linear(
     weight_block_size: Optional[List[int]] = None,
     act_scale_ue8m0: bool = False,
@@ -1414,7 +1404,7 @@ def _dispatch_auto_backend(act_scale_ue8m0: bool = False) -> Callable:
         #     that switches at M=32 would break.
         if (
             _HAS_FLASHINFER_SM90_SWAPAB
-            and _is_h20()
+            and is_h20()
             and not act_scale_ue8m0
             and not _h20_swapab_opt_out()
         ):
@@ -1851,28 +1841,34 @@ def _use_fp8_block32_sm90_hybrid(
     output_dtype: torch.dtype,
     input_scale: Optional[torch.Tensor],
 ) -> bool:
+    # Check static layer/config properties before inspecting M so non-block32
+    # layers (e.g. [128, 128]) short-circuit without introducing dynamic-M
+    # torch.compile guards.
     if not (
-        get_fp8_gemm_runner_backend().is_auto()
-        and _is_h20()
-        and weight.ndim == 2
-        and prefers_fp8_block32_sm90_over_deepgemm(
-            input_2d.shape[0], weight.shape[0], weight.shape[1]
-        )
+        list(block_size) == [32, 32]
+        and output_dtype == torch.bfloat16
+        and get_fp8_gemm_runner_backend().is_auto()
+        and is_h20()
     ):
         return False
     if _is_batch_invariant_or_deterministic():
         return False
     if input_scale is not None:
-        return use_fp8_block32_sm90_gemm(
+        if not use_fp8_block32_sm90_gemm(
             input_2d, weight, input_scale, weight_scale, block_size, output_dtype
-        )
-    return (
+        ):
+            return False
+    elif not (
         supports_fp8_block32_sm90_weight(weight, weight_scale, block_size, output_dtype)
         and input_2d.is_cuda
         and input_2d.dtype == torch.bfloat16
         and input_2d.is_contiguous()
         and input_2d.device == weight.device
         and input_2d.shape[1] == weight.shape[1]
+    ):
+        return False
+    return prefers_fp8_block32_sm90_over_deepgemm(
+        input_2d.shape[0], weight.shape[0], weight.shape[1]
     )
 
 

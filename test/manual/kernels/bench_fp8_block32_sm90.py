@@ -140,8 +140,15 @@ def main() -> None:
         raise SystemExit(f"Requires an NVIDIA SM90 GPU, got {arch}")
 
     shapes = _parse_shapes(args.shapes)
+    for n, k in shapes:
+        if n <= 0 or n % 64 != 0 or k <= 0 or k % 32 != 0:
+            raise SystemExit(
+                f"Unsupported shape {n}x{k}: fp8_block32_sm90_gemm requires "
+                f"N>0 multiple of 64 and K>0 multiple of 32"
+            )
     ms = [int(v.strip()) for v in args.ms.split(",") if v.strip()]
     min_ring_bytes = args.ring_mb * 1024 * 1024
+    max_ring_slots = 128
     stream = torch.cuda.Stream()
 
     dg_wrapper = None
@@ -153,12 +160,13 @@ def main() -> None:
         dg_wrapper = deep_gemm_wrapper
 
     print(
-        f"Cold-L2 Rotating-Ring CUDA Graph Bench | {arch.name} "
-        f"| SMs={arch.num_sms} | ring >= {args.ring_mb} MB"
+        f"Rotating-Ring CUDA Graph Bench | {arch.name} "
+        f"| SMs={arch.num_sms} | target ring={args.ring_mb} MiB "
+        f"(cap={max_ring_slots} slots)"
     )
     hdr = (
-        f"{'Shape(N,K)':<13} | {'M':>5} | {'BaseTr(us)':>10} | {'Ours(us)':>9} | "
-        f"{'vsBase':>7} | {'BF16(us)':>9} | {'vsBF16':>7}"
+        f"{'Shape(N,K)':<13} | {'RingMB':>6} | {'M':>5} | {'BaseTr(us)':>10} | "
+        f"{'Ours(us)':>9} | {'vsBase':>7} | {'BF16(us)':>9} | {'vsBF16':>7}"
     )
     if dg_wrapper is not None:
         hdr += f" | {'DG(us)':>9} | {'vsDG':>7}"
@@ -166,7 +174,13 @@ def main() -> None:
     print("-" * len(hdr))
 
     for n, k in shapes:
-        ring_len = max(2, min(128, math.ceil(min_ring_bytes / (n * k))))
+        ring_len = max(2, min(max_ring_slots, math.ceil(min_ring_bytes / (n * k))))
+        actual_ring_mb = (ring_len * n * k) / (1024 * 1024)
+        if actual_ring_mb < args.ring_mb:
+            print(
+                f"[warn] {n}x{k}: capped at {ring_len} slots "
+                f"({actual_ring_mb:.1f} MiB < target {args.ring_mb} MiB; L2 may stay warm)"
+            )
         b_ring, bs_ring, w_bf16_ring = [], [], []
         for slot in range(ring_len):
             g = torch.Generator(device="cuda").manual_seed(100 + slot)
@@ -187,6 +201,10 @@ def main() -> None:
             )
             a_q, a_s = _quantize_act_block32(a_bf16)
             out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+            # Validate inputs and output contract once before timing with validate=False.
+            fp8_block32_sm90_gemm(
+                a_q, b_ring[0], a_s, bs_ring[0], out=out, validate=True
+            )
 
             with patch.object(
                 fp8_kernel, "use_fp8_block32_sm90_gemm", return_value=False
@@ -209,8 +227,9 @@ def main() -> None:
                 lambda s: F.linear(a_bf16, w_bf16_ring[s]), ring_len, stream
             )
             row = (
-                f"{f'{n}x{k}':<13} | {m:>5} | {us_base:>10.2f} | {us_ours:>9.2f} | "
-                f"{us_base / us_ours:>6.2f}x | {us_bf16:>9.2f} | {us_bf16 / us_ours:>6.2f}x"
+                f"{f'{n}x{k}':<13} | {actual_ring_mb:>6.1f} | {m:>5} | {us_base:>10.2f} | "
+                f"{us_ours:>9.2f} | {us_base / us_ours:>6.2f}x | {us_bf16:>9.2f} | "
+                f"{us_bf16 / us_ours:>6.2f}x"
             )
             if dg_wrapper is not None:
                 a_s_tma = a_s.t().contiguous().t()
