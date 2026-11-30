@@ -1,0 +1,28 @@
+python/sglang/kernels/arch/_cuda.py
+  h_65d95dfcbf63bf 3,9-12,54-58
+python/sglang/kernels/arch/base.py
+  h_65d95dfcbf63bf 77-81
+python/sglang/kernels/ops/gemm/fp8_block32_sm90.py
+  h_65d95dfcbf63bf 237-239,510-520,578-580,584,594-627,631,640,664-675,677-711,714-718,720-726,728-738,740-760,762-776,778,781-785,787-793,795-805,825-826,828-837
+python/sglang/kernels/ops/gemm/fp8_kernel.py
+  h_65d95dfcbf63bf 12,15,631-632,634,641-643,647
+python/sglang/srt/layers/quantization/fp8_utils.py
+  h_65d95dfcbf63bf 10,12,14,752-753,768-774,776-782,1855-1856,1863,1870-1871,1874-1875,1933-1935,1937-1940,1944-1945
+test/manual/kernels/bench_fp8_block32_sm90.py
+  h_65d95dfcbf63bf 1-240
+test/registered/kernels/ops/gemm/test_fp8_block32_sm90.py
+  h_65d95dfcbf63bf 272-294,301,355-372
+test/registered/unit/kernels/test_fp8_block32_sm90_dispatch.py
+  h_65d95dfcbf63bf 171-190,194,212-221,471-472,486-489,503,505-514,516-517,519-588,590-595,597,606,608-609,644-819
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f619df1c48eba0712baa343ed3359438ba1d3687",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
