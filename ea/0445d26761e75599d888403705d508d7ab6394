@@ -1,0 +1,25 @@
+test/registered/unit/layers/quantization/test_fp8_blockwise_linear_backends.py
+  h_65d95dfcbf63bf 271-323
+python/sglang/srt/layers/quantization/fp8_utils.py
+  h_65d95dfcbf63bf 1989,1991-1996
+python/sglang/kernels/ops/quantization/fp8_kernel.py
+  h_65d95dfcbf63bf 509,511-533,562,566-603,619-621,639-658,660-663,666-670,700,745,749-754
+test/registered/kernels/ops/quantization/test_per_token_group_quant.py
+  h_65d95dfcbf63bf 238-281,283-425
+  h_65d95dfcbf63bf 282
+python/sglang/kernels/jit/csrc/gemm/per_token_group_quant.cuh
+  h_65d95dfcbf63bf 542
+python/sglang/kernels/ops/quantization/per_token_group_quant.py
+  h_65d95dfcbf63bf 23,105-154,177,182-201,203
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ea0445d26761e75599d888403705d508d7ab6394",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
