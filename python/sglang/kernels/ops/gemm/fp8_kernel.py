@@ -669,10 +669,13 @@ def w8a8_block_fp8_matmul_triton(
         config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
         # Split-K accumulates K in separate partials whose reduction order
         # depends on M, so the same row can produce different results at
-        # different batch sizes. Deterministic inference promises batch
-        # invariant ops, so drop these meta-parameters instead of passing
-        # disabled values that the single-accumulator kernels do not accept.
-        if deterministic:
+        # different batch sizes. Deterministic inference (and batch-invariant
+        # mode for block-32) promises batch-invariant ops, so drop these
+        # meta-parameters instead of passing disabled values that the
+        # single-accumulator kernels do not accept.
+        if deterministic or (
+            require_batch_invariant and block_n == 32 and block_k == 32
+        ):
             config = {
                 key: value
                 for key, value in config.items()

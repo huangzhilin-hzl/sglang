@@ -60,14 +60,14 @@ def _fp8_block32_gemv_kernel(
 ):
     """Single-pass direct-store GEMV for M=1 wide-N, short-K projections."""
     NUM_K_GROUPS: tl.constexpr = K // 32
-    pid_n = tl.program_id(0)
+    pid_n = tl.program_id(0).to(tl.int64)
 
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, 32)
 
     accumulator = tl.zeros((BLOCK_N,), dtype=tl.float32)
-    b_row_ptrs = b_ptr + offs_n.to(tl.int64)[:, None] * K
-    b_scale_row_ptr = b_scale_ptr + pid_n.to(tl.int64) * stride_b_scale_n
+    b_row_ptrs = b_ptr + offs_n[:, None] * K
+    b_scale_row_ptr = b_scale_ptr + pid_n * stride_b_scale_n
 
     for k_group in range(0, NUM_K_GROUPS):
         offs_k_group = k_group * 32 + offs_k
@@ -576,6 +576,17 @@ def _choose_split_k(
     return best_split_k
 
 
+# Keep N and K safely within signed int32 tile-index bounds (multiple of 1024 so
+# pid_n * BLOCK_N + BLOCK_N - 1 never wraps int32 for any BLOCK_N <= 1024).
+_MAX_BLOCK32_DIM = (1 << 31) - 1024
+
+
+@torch.compiler.assume_constant_result
+def _is_sm90_arch() -> bool:
+    """Return whether the local GPU is SM90, evaluated eagerly under torch.compile."""
+    return current_arch().is_sm(9, 0)
+
+
 def supports_fp8_block32_sm90_weight(
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -583,14 +594,15 @@ def supports_fp8_block32_sm90_weight(
     output_dtype: torch.dtype,
 ) -> bool:
     """Return whether weight/scale tensors and output dtype satisfy the SM90 block-32x32 contract."""
-    if not current_arch().is_sm(9, 0):
-        return False
+    # Short-circuit non-block32 / non-BF16 callers before probing device arch.
     if (
         len(block_size) != 2
         or block_size[0] != 32
         or block_size[1] != 32
         or output_dtype != torch.bfloat16
     ):
+        return False
+    if not _is_sm90_arch():
         return False
     if not (
         weight.is_cuda
@@ -605,9 +617,9 @@ def supports_fp8_block32_sm90_weight(
         return False
     n, k = weight.shape
     return (
-        k > 0
+        0 < k <= _MAX_BLOCK32_DIM
         and k % 32 == 0
-        and n > 0
+        and 0 < n <= _MAX_BLOCK32_DIM
         and n % 64 == 0
         and weight_scale.shape == (n // 32, k // 32)
         and weight_scale.stride(0) >= 0
@@ -840,10 +852,19 @@ def fp8_block32_sm90_gemm(
             )
         m, k = A.shape
         n, weight_k = B.shape
-        if k != weight_k or k == 0 or k % 32 != 0 or n == 0 or n % 64 != 0:
+        if (
+            k != weight_k
+            or k <= 0
+            or k > _MAX_BLOCK32_DIM
+            or k % 32 != 0
+            or n <= 0
+            or n > _MAX_BLOCK32_DIM
+            or n % 64 != 0
+        ):
             raise ValueError(
                 f"Unsupported shape for block-32x32 SM90 FP8 GEMM: A={A.shape}, "
-                f"B={B.shape} (require K>0 multiple of 32 and N>0 multiple of 64)"
+                f"B={B.shape} (require 0 < K <= {_MAX_BLOCK32_DIM} multiple of 32 "
+                f"and 0 < N <= {_MAX_BLOCK32_DIM} multiple of 64)"
             )
         if As.shape != (m, k // 32) or Bs.shape != (n // 32, k // 32):
             raise ValueError(

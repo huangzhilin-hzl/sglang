@@ -8,6 +8,7 @@ Usage:
     python test/manual/kernels/bench_fp8_block32_sm90.py
     python test/manual/kernels/bench_fp8_block32_sm90.py --ms 1,16,64,512,2048,4096,8192,16384
     python test/manual/kernels/bench_fp8_block32_sm90.py --with-deepgemm
+    python test/manual/kernels/bench_fp8_block32_sm90.py --with-linear --ue8m0
 """
 
 from __future__ import annotations
@@ -133,6 +134,19 @@ def main() -> None:
         action="store_true",
         help="Also benchmark DeepGEMM block-32x32 (requires ENABLE_JIT_DEEPGEMM).",
     )
+    parser.add_argument(
+        "--with-linear",
+        action="store_true",
+        help=(
+            "Also benchmark end-to-end deepgemm_w8a8_block_fp8_linear_with_fallback "
+            "(BF16 -> quant -> GEMM -> BF16) comparing DeepGEMM vs H20 Hybrid."
+        ),
+    )
+    parser.add_argument(
+        "--ue8m0",
+        action="store_true",
+        help="Use UE8M0 activation scales in --with-linear mode (default: FP32).",
+    )
     args = parser.parse_args()
 
     arch = current_arch()
@@ -152,12 +166,20 @@ def main() -> None:
     stream = torch.cuda.Stream()
 
     dg_wrapper = None
-    if args.with_deepgemm:
+    fp8_utils = None
+    if args.with_deepgemm or args.with_linear:
         from sglang.srt.layers import deep_gemm_wrapper
 
         if not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
-            raise SystemExit("--with-deepgemm requested but ENABLE_JIT_DEEPGEMM=False")
-        dg_wrapper = deep_gemm_wrapper
+            raise SystemExit(
+                "--with-deepgemm/--with-linear requested but ENABLE_JIT_DEEPGEMM=False"
+            )
+        if args.with_deepgemm:
+            dg_wrapper = deep_gemm_wrapper
+        if args.with_linear:
+            from sglang.srt.layers.quantization import fp8_utils as _fp8_utils
+
+            fp8_utils = _fp8_utils
 
     print(
         f"Rotating-Ring CUDA Graph Bench | {arch.name} "
@@ -170,6 +192,9 @@ def main() -> None:
     )
     if dg_wrapper is not None:
         hdr += f" | {'DG(us)':>9} | {'vsDG':>7}"
+    if fp8_utils is not None:
+        scale_tag = "UE8" if args.ue8m0 else "F32"
+        hdr += f" | {f'LinDG-{scale_tag}':>10} | {f'LinHy-{scale_tag}':>10} | {'LinSpd':>7}"
     print(hdr)
     print("-" * len(hdr))
 
@@ -232,7 +257,7 @@ def main() -> None:
                 f"{us_bf16 / us_ours:>6.2f}x"
             )
             if dg_wrapper is not None:
-                a_s_tma = a_s.t().contiguous().t()
+                a_s_tma = dg_wrapper.get_mn_major_tma_aligned_tensor(a_s)
                 us_dg = _bench_cold_l2_graph(
                     lambda s: fp8_kernel.w8a8_block_fp8_matmul_deepgemm(
                         a_q,
@@ -247,6 +272,37 @@ def main() -> None:
                     stream,
                 )
                 row += f" | {us_dg:>9.2f} | {us_dg / us_ours:>6.2f}x"
+            if fp8_utils is not None:
+                us_lin_dg = _bench_cold_l2_graph(
+                    lambda s: fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
+                        a_bf16,
+                        b_ring[s],
+                        [32, 32],
+                        bs_ring[s],
+                        act_scale_ue8m0=args.ue8m0,
+                        output=out,
+                        enable_h20_block32_hybrid=False,
+                    ),
+                    ring_len,
+                    stream,
+                )
+                us_lin_hy = _bench_cold_l2_graph(
+                    lambda s: fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
+                        a_bf16,
+                        b_ring[s],
+                        [32, 32],
+                        bs_ring[s],
+                        act_scale_ue8m0=args.ue8m0,
+                        output=out,
+                        enable_h20_block32_hybrid=True,
+                    ),
+                    ring_len,
+                    stream,
+                )
+                row += (
+                    f" | {us_lin_dg:>10.2f} | {us_lin_hy:>10.2f} | "
+                    f"{us_lin_dg / us_lin_hy:>6.2f}x"
+                )
             print(row)
 
         b_ring.clear()

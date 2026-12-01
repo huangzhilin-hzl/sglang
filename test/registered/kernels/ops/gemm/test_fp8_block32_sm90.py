@@ -307,23 +307,41 @@ class TestFp8Block32Sm90Gemm(CustomTestCase):
 
         from sglang.kernels.ops.gemm import fp8_kernel
 
-        # Construct cancelling K-groups where split-K=2 (M=16) vs split-K=1 (M=128)
-        # would otherwise produce different outputs; standalone batch-invariant mode
-        # must route to the single-accumulator fallback and match bit-for-bit.
-        n, k = 1024, 288
-        a_16, b, a_s_16, b_s = _make_block32_inputs(16, n, k, seed=940)
-        a_128 = torch.cat([a_16, a_16.repeat(7, 1)], dim=0)
-        a_s_128 = torch.cat([a_s_16, a_s_16.repeat(7, 1)], dim=0)
-        with patch.object(
-            fp8_kernel, "is_batch_invariant_mode_enabled", return_value=True
-        ):
-            out_16 = w8a8_block_fp8_matmul_triton(
-                a_16, b, a_s_16, b_s, [32, 32], output_dtype=torch.bfloat16
-            )
-            out_128 = w8a8_block_fp8_matmul_triton(
-                a_128, b, a_s_128, b_s, [32, 32], output_dtype=torch.bfloat16
-            )
-        torch.testing.assert_close(out_16, out_128[:16], rtol=0, atol=0)
+        # Cover both a shape without JSON config (1024x288) and a shape with
+        # tuned H20/H200 Split-K JSON config (576x5120: SPLIT_K=16 at M=16 vs 1
+        # at M=128) using cancelling K-groups so different reduction orders would
+        # yield distinct bits. Standalone batch-invariant mode must route both
+        # to the single-accumulator fallback and match bit-for-bit.
+        for n, k in ((1024, 288), (576, 5120)):
+            with self.subTest(n=n, k=k):
+                a_16, b, a_s_16, b_s = _make_block32_inputs(16, n, k, seed=940)
+                if k >= 5120:
+                    # Craft K-group contributions (+2^24, +1, -2^24 across split
+                    # boundaries) where 16-way split-K and single-accumulator
+                    # produce different results (0 vs 1).
+                    a_16 = torch.ones((16, k), dtype=torch.float8_e4m3fn, device="cuda")
+                    b = torch.ones((n, k), dtype=torch.float8_e4m3fn, device="cuda")
+                    a_s_16 = torch.zeros(
+                        (16, k // 32), dtype=torch.float32, device="cuda"
+                    )
+                    b_s = torch.ones(
+                        (n // 32, k // 32), dtype=torch.float32, device="cuda"
+                    )
+                    a_s_16[:, 0] = float(2**24) / 32.0
+                    a_s_16[:, 1] = 1.0 / 32.0
+                    a_s_16[:, k // 32 - 1] = -float(2**24) / 32.0
+                a_128 = torch.cat([a_16, a_16.repeat(7, 1)], dim=0)
+                a_s_128 = torch.cat([a_s_16, a_s_16.repeat(7, 1)], dim=0)
+                with patch.object(
+                    fp8_kernel, "is_batch_invariant_mode_enabled", return_value=True
+                ):
+                    out_16 = w8a8_block_fp8_matmul_triton(
+                        a_16, b, a_s_16, b_s, [32, 32], output_dtype=torch.bfloat16
+                    )
+                    out_128 = w8a8_block_fp8_matmul_triton(
+                        a_128, b, a_s_128, b_s, [32, 32], output_dtype=torch.bfloat16
+                    )
+                torch.testing.assert_close(out_16, out_128[:16], rtol=0, atol=0)
 
     def test_deepgemm_hybrid_linear_matches_deepgemm(self):
         from unittest.mock import patch
@@ -421,6 +439,7 @@ class TestFp8Block32Sm90Gemm(CustomTestCase):
     def test_block32_hybrid_torch_compile_no_dynamic_m_recompile(self):
         from unittest.mock import patch
 
+        from sglang.kernels import arch as arch_module
         from sglang.kernels.ops.gemm import fp8_block32_sm90
         from sglang.srt.layers import deep_gemm_wrapper
         from sglang.srt.layers.quantization import fp8_utils
@@ -446,43 +465,51 @@ class TestFp8Block32Sm90Gemm(CustomTestCase):
                 enable_h20_block32_hybrid=True,
             )
 
+        orig_arch = arch_module._DEVICE_ARCH
+        arch_module._DEVICE_ARCH = None
         torch._dynamo.reset()
         compiled = torch.compile(_linear, backend=_counting_backend, fullgraph=True)
-        with patch.object(fp8_block32_sm90, "_sm_count", return_value=78):
-            # Mark M dynamic across [2, 256] (matching piecewise CUDA graph's
-            # maybe_mark_dynamic, which avoids PyTorch's 0/1 specialization)
-            # spanning both hybrid-Triton (M <= 64) and DeepGEMM (M > 64).
-            x0 = (
-                torch.randn(
-                    (8, k),
-                    dtype=torch.bfloat16,
-                    device="cuda",
-                    generator=torch.Generator(device="cuda").manual_seed(991),
-                )
-                * 0.5
-            )
-            torch._dynamo.mark_dynamic(x0, 0, min=2, max=256)
-            out0 = compiled(x0)
-            ref0 = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
-                x0, b, [32, 32], b_s, act_scale_ue8m0=True
-            )
-            torch.testing.assert_close(out0, ref0, rtol=2e-2, atol=2e-2)
-
-            for m in (2, 16, 32, 64, 128):
-                xm = (
+        try:
+            with patch.object(fp8_block32_sm90, "_sm_count", return_value=78):
+                # Mark M dynamic across [2, 256] (matching piecewise CUDA graph's
+                # maybe_mark_dynamic, which avoids PyTorch's 0/1 specialization)
+                # spanning both hybrid-Triton (M <= 64) and DeepGEMM (M > 64).
+                x0 = (
                     torch.randn(
-                        (m, k),
+                        (8, k),
                         dtype=torch.bfloat16,
                         device="cuda",
-                        generator=torch.Generator(device="cuda").manual_seed(992 + m),
+                        generator=torch.Generator(device="cuda").manual_seed(991),
                     )
                     * 0.5
                 )
-                out_m = compiled(xm)
-                ref_m = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
-                    xm, b, [32, 32], b_s, act_scale_ue8m0=True
+                torch._dynamo.mark_dynamic(x0, 0, min=2, max=256)
+                out0 = compiled(x0)
+                ref0 = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
+                    x0, b, [32, 32], b_s, act_scale_ue8m0=True
                 )
-                torch.testing.assert_close(out_m, ref_m, rtol=2e-2, atol=2e-2)
+                torch.testing.assert_close(out0, ref0, rtol=2e-2, atol=2e-2)
+
+                for m in (2, 16, 32, 64, 128):
+                    xm = (
+                        torch.randn(
+                            (m, k),
+                            dtype=torch.bfloat16,
+                            device="cuda",
+                            generator=torch.Generator(device="cuda").manual_seed(
+                                992 + m
+                            ),
+                        )
+                        * 0.5
+                    )
+                    out_m = compiled(xm)
+                    ref_m = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
+                        xm, b, [32, 32], b_s, act_scale_ue8m0=True
+                    )
+                    torch.testing.assert_close(out_m, ref_m, rtol=2e-2, atol=2e-2)
+        finally:
+            if arch_module._DEVICE_ARCH is None:
+                arch_module._DEVICE_ARCH = orig_arch
         self.assertEqual(compile_count[0], 1)
 
 

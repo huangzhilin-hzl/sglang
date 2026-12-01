@@ -559,20 +559,36 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
                 )
                 self.assertIs(out, fallback_out)
 
-        # Standalone batch-invariant mode only guards the new SM90 block-32 fast
-        # path and does not alter deterministic-only JSON config stripping on
-        # other block sizes.
+        # Standalone batch-invariant mode strips SPLIT_K/SWAP_AB on block-32
+        # fallback JSON configs (guaranteeing batch-invariant block-32 fallback),
+        # while preserving deterministic-only JSON stripping on other block sizes.
         a_128 = torch.empty((16, 128), dtype=torch.float8_e4m3fn)
         b_128 = torch.empty((128, 128), dtype=torch.float8_e4m3fn)
         a_s_128 = torch.empty((16, 1), dtype=torch.float32)
         b_s_128 = torch.empty((1, 1), dtype=torch.float32)
-        json_cfg = {
+        a_32 = torch.empty((16, 5120), dtype=torch.float8_e4m3fn)
+        b_32 = torch.empty((576, 5120), dtype=torch.float8_e4m3fn)
+        a_s_32 = torch.empty((16, 160), dtype=torch.float32)
+        b_s_32 = torch.empty((18, 160), dtype=torch.float32)
+        json_cfg_128 = {
             16: {
                 "BLOCK_SIZE_M": 16,
                 "BLOCK_SIZE_N": 64,
                 "BLOCK_SIZE_K": 128,
                 "GROUP_SIZE_M": 32,
                 "SWAP_AB": True,
+                "num_warps": 4,
+                "num_stages": 3,
+            }
+        }
+        json_cfg_32 = {
+            16: {
+                "BLOCK_SIZE_M": 16,
+                "BLOCK_SIZE_N": 64,
+                "BLOCK_SIZE_K": 32,
+                "GROUP_SIZE_M": 32,
+                "SWAP_AB": True,
+                "SPLIT_K": 16,
                 "num_warps": 4,
                 "num_stages": 3,
             }
@@ -585,17 +601,45 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
 
             def __getitem__(self, _grid):
                 def _run(*args, **kwargs):
-                    launched.append((self.tag, "SWAP_AB" in kwargs))
+                    launched.append(
+                        (self.tag, "SWAP_AB" in kwargs, "SPLIT_K" in kwargs)
+                    )
 
                 return _run
 
-        for mode, batch_inv, det_inf, expected_launch in (
-            ("batch_invariant_only", True, False, ("hopper", True)),
-            ("deterministic_inference", False, True, ("default", False)),
-        ):
+        cases = (
+            (
+                "block128_batch_invariant_only",
+                (a_128, b_128, a_s_128, b_s_128),
+                [128, 128],
+                json_cfg_128,
+                True,
+                False,
+                ("hopper", True, False),
+            ),
+            (
+                "block128_deterministic",
+                (a_128, b_128, a_s_128, b_s_128),
+                [128, 128],
+                json_cfg_128,
+                False,
+                True,
+                ("default", False, False),
+            ),
+            (
+                "block32_batch_invariant_only",
+                (a_32, b_32, a_s_32, b_s_32),
+                [32, 32],
+                json_cfg_32,
+                True,
+                False,
+                ("default", False, False),
+            ),
+        )
+        for mode, operands, bsize, jcfg, batch_inv, det_inf, expected_launch in cases:
             launched.clear()
             with (
-                self.subTest(block128_mode=mode),
+                self.subTest(mode=mode),
                 patch.object(
                     fp8_kernel, "prepare_block_fp8_matmul_inputs", _fake_prepare
                 ),
@@ -623,7 +667,7 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
                     ),
                 ),
                 patch.object(
-                    fp8_kernel, "get_w8a8_block_fp8_configs", return_value=json_cfg
+                    fp8_kernel, "get_w8a8_block_fp8_configs", return_value=jcfg
                 ),
                 patch.object(
                     fp8_kernel,
@@ -640,14 +684,86 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
                 ),
             ):
                 fp8_kernel.w8a8_block_fp8_matmul_triton(
-                    a_128,
-                    b_128,
-                    a_s_128,
-                    b_s_128,
-                    [128, 128],
+                    *operands,
+                    bsize,
                     output_dtype=torch.bfloat16,
                 )
             self.assertEqual(launched, [expected_launch])
+
+    def test_cold_torch_compile_and_int32_dim_bounds(self):
+        h20 = _cuda_arch(9, 0, 78, "NVIDIA H20")
+        w_128 = _fake_tensor((128, 128), dtype=torch.float8_e4m3fn)
+        ws_128 = _fake_tensor((1, 1), dtype=torch.float32)
+
+        # Non-block32 / non-BF16 callers must short-circuit before probing current_arch().
+        with patch.object(
+            fp8_block32_sm90,
+            "current_arch",
+            side_effect=AssertionError("current_arch should not be called"),
+        ):
+            self.assertFalse(
+                fp8_block32_sm90.supports_fp8_block32_sm90_weight(
+                    w_128, ws_128, [128, 128], torch.bfloat16
+                )
+            )
+            self.assertFalse(
+                fp8_block32_sm90.supports_fp8_block32_sm90_weight(
+                    w_128, ws_128, [32, 32], torch.float16
+                )
+            )
+
+        # Cold torch.compile(fullgraph=True) with _DEVICE_ARCH = None must not
+        # fail inside PlatformInfo.detect() for either [128, 128] or [32, 32].
+        x_cpu = torch.zeros((4, 64), dtype=torch.bfloat16)
+        w_cpu = torch.zeros((64, 64), dtype=torch.float8_e4m3fn)
+        ws_cpu = torch.ones((2, 2), dtype=torch.float32)
+        for bsize in ([128, 128], [32, 32]):
+            with self.subTest(cold_compile_block_size=bsize):
+                orig_arch = arch_module._DEVICE_ARCH
+                arch_module._DEVICE_ARCH = None
+                torch._dynamo.reset()
+                try:
+
+                    def _fn(x):
+                        ok = fp8_block32_sm90.supports_fp8_block32_sm90_weight(
+                            w_cpu, ws_cpu, bsize, torch.bfloat16
+                        )
+                        return x + (1.0 if ok else 0.0)
+
+                    compiled = torch.compile(
+                        _fn, backend=lambda gm, _ex: gm, fullgraph=True
+                    )
+                    out = compiled(x_cpu)
+                    torch.testing.assert_close(out, x_cpu)
+                finally:
+                    arch_module._DEVICE_ARCH = orig_arch
+                    torch._dynamo.reset()
+
+        # Dimensions above _MAX_BLOCK32_DIM must be rejected so int32 tile indices cannot wrap.
+        huge_n = (1 << 31) + 64
+        huge_k = (1 << 31) + 32
+        with patch.object(arch_module, "_DEVICE_ARCH", h20):
+            w_huge_n = _fake_tensor((huge_n, 32), dtype=torch.float8_e4m3fn)
+            ws_huge_n = _fake_tensor((huge_n // 32, 1), dtype=torch.float32)
+            self.assertFalse(
+                fp8_block32_sm90.supports_fp8_block32_sm90_weight(
+                    w_huge_n, ws_huge_n, [32, 32], torch.bfloat16
+                )
+            )
+            a_huge_n = _fake_tensor((1, 32), dtype=torch.float8_e4m3fn)
+            as_huge_n = _fake_tensor((1, 1), dtype=torch.float32)
+            with self.assertRaisesRegex(ValueError, "Unsupported shape"):
+                fp8_block32_sm90.fp8_block32_sm90_gemm(
+                    a_huge_n, w_huge_n, as_huge_n, ws_huge_n, validate=True
+                )
+
+            w_huge_k = _fake_tensor((64, huge_k), dtype=torch.float8_e4m3fn)
+            ws_huge_k = _fake_tensor((2, huge_k // 32), dtype=torch.float32)
+            self.assertFalse(
+                fp8_block32_sm90.supports_fp8_block32_sm90_weight(
+                    w_huge_k, ws_huge_k, [32, 32], torch.bfloat16
+                )
+            )
 
     def test_launch_switches_to_tensor_cuda_device(self):
         a, b, a_s, b_s = _valid_fake_operands(m=1, n=5120, k=288, device="cuda:1")
