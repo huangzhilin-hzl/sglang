@@ -55,11 +55,11 @@ def _fp8_block32_gemv_kernel(
     b_scale_ptr,
     out_ptr,
     K: tl.constexpr,
-    NUM_K_GROUPS: tl.constexpr,
     stride_b_scale_n,
     BLOCK_N: tl.constexpr,
 ):
     """Single-pass direct-store GEMV for M=1 wide-N, short-K projections."""
+    NUM_K_GROUPS: tl.constexpr = K // 32
     pid_n = tl.program_id(0)
 
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -95,7 +95,6 @@ def _fp8_block32_swapab_wgmma_kernel(
     stride_split_k,
     N: tl.constexpr,
     K: tl.constexpr,
-    NUM_K_GROUPS: tl.constexpr,
     stride_a_m,
     stride_a_scale_m,
     stride_b_scale_n,
@@ -107,6 +106,7 @@ def _fp8_block32_swapab_wgmma_kernel(
     FULL_M: tl.constexpr,
 ):
     """Hopper WGMMA Swap-AB (B @ A^T) with 64/128-row weight tiles and 2x K unroll."""
+    NUM_K_GROUPS: tl.constexpr = K // 32
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
 
@@ -316,7 +316,6 @@ def _fp8_block32_large_m_wgmma_kernel(
     stride_split_k,
     N: tl.constexpr,
     K: tl.constexpr,
-    NUM_K_GROUPS: tl.constexpr,
     stride_a_m,
     stride_a_scale_m,
     stride_b_scale_n,
@@ -327,6 +326,7 @@ def _fp8_block32_large_m_wgmma_kernel(
     DIRECT_STORE: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr,
 ):
+    NUM_K_GROUPS: tl.constexpr = K // 32
     pid = tl.program_id(0)
     pid_k = tl.program_id(1)
     num_pid_m = tl.cdiv(M, BLOCK_M)
@@ -676,7 +676,6 @@ def _launch_fp8_block32_sm90_gemm(
                 Bs,
                 out,
                 K=k,
-                NUM_K_GROUPS=num_k_groups,
                 stride_b_scale_n=Bs.stride(0),
                 BLOCK_N=32,
                 num_warps=4,
@@ -698,6 +697,8 @@ def _launch_fp8_block32_sm90_gemm(
             )
             stride_split_k = m * n
             direct_store = split_k == 1
+            # Ephemeral FP32 partials (split_k * m * n * 4 bytes); non-overlapping
+            # layers reuse the same CUDA Graph private allocator pool.
             target = (
                 out
                 if direct_store
@@ -713,7 +714,6 @@ def _launch_fp8_block32_sm90_gemm(
                 stride_split_k,
                 N=n,
                 K=k,
-                NUM_K_GROUPS=num_k_groups,
                 stride_a_m=A.stride(0),
                 stride_a_scale_m=As.stride(0),
                 stride_b_scale_n=Bs.stride(0),
@@ -780,7 +780,6 @@ def _launch_fp8_block32_sm90_gemm(
                 stride_split_k,
                 N=n,
                 K=k,
-                NUM_K_GROUPS=num_k_groups,
                 stride_a_m=A.stride(0),
                 stride_a_scale_m=As.stride(0),
                 stride_b_scale_n=Bs.stride(0),

@@ -603,6 +603,23 @@ def w8a8_mxfp8_matmul_deepgemm(
     return C
 
 
+def _is_deterministic_inference_enabled() -> bool:
+    context = get_context()
+    return (
+        context.is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
+
+
+def is_batch_invariant_or_deterministic() -> bool:
+    """Whether batch-invariant or deterministic mode pins GEMMs to one kernel.
+
+    Safe in standalone callers (tools, unit tests) with no published ``exec``
+    runtime-context namespace.
+    """
+    return is_batch_invariant_mode_enabled() or _is_deterministic_inference_enabled()
+
+
 def w8a8_block_fp8_matmul_triton(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -628,13 +645,7 @@ def w8a8_block_fp8_matmul_triton(
         torch.Tensor: The result of matmul.
     """
 
-    # Standalone callers (tools, unit tests) have no published exec namespace,
-    # while batch-invariant mode can also be enabled independently.
-    context = get_context()
-    deterministic = (
-        context.is_config_namespace_published("exec")
-        and get_exec().deterministic.enable_deterministic_inference
-    )
+    deterministic = _is_deterministic_inference_enabled()
     require_batch_invariant = deterministic or is_batch_invariant_mode_enabled()
 
     # Route eligible SM90 block-32x32 BF16 matmuls directly to the SM90 kernel

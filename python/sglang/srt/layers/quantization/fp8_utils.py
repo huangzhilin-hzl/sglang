@@ -15,6 +15,7 @@ from sglang.kernels.ops.gemm.fp8_block32_sm90 import (
 )
 from sglang.kernels.ops.gemm.fp8_kernel import (
     get_w8a8_channelwise_fp8_config,
+    is_batch_invariant_or_deterministic,
     triton_scaled_mm,
     w8a8_block_fp8_matmul_deepgemm,
     w8a8_block_fp8_matmul_triton,
@@ -749,27 +750,11 @@ if get_platform().is_sm90 and is_flashinfer_available():
         pass
 
 
-def _is_batch_invariant_or_deterministic() -> bool:
-    """Whether batch-invariant or deterministic mode pins GEMMs to one kernel."""
-    # Deferred import: the batch-invariant helpers are read lazily everywhere else
-    # in this file too (see the [32, 32] path), so do not pull them in at import.
-    from sglang.srt.layers.quantization.mxfp8_input import (
-        batch_invariant_or_deterministic,
-    )
-
-    try:
-        return batch_invariant_or_deterministic()
-    except ValueError:
-        # No runtime context: a standalone FP8 linear (diffusion, unit construction)
-        # has no server to have enabled deterministic inference either.
-        return False
-
-
 def _h20_swapab_opt_out() -> bool:
     """Whether an opt-in feature pins block-FP8 GEMM to one kernel for every M."""
     if _fp8_block_gemv_enabled():
         return True
-    return _is_batch_invariant_or_deterministic()
+    return is_batch_invariant_or_deterministic()
 
 
 def dispatch_w8a8_block_fp8_linear(
@@ -794,6 +779,12 @@ def dispatch_w8a8_block_fp8_linear(
             or (get_platform().is_sm100 and backend.is_deep_gemm() and act_scale_ue8m0)
         )
     ):
+        if backend.is_auto() and is_h20() and not is_batch_invariant_or_deterministic():
+            return partial(
+                deepgemm_w8a8_block_fp8_linear_with_fallback,
+                act_scale_ue8m0=act_scale_ue8m0,
+                enable_h20_block32_hybrid=True,
+            )
         return partial(
             deepgemm_w8a8_block_fp8_linear_with_fallback,
             act_scale_ue8m0=act_scale_ue8m0,
@@ -1833,7 +1824,7 @@ def _deepgemm_packed_input_valid(input, weight, input_scale, weight_scale) -> bo
     )
 
 
-def _use_fp8_block32_sm90_hybrid(
+def _can_use_h20_block32_hybrid_static(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -1841,34 +1832,83 @@ def _use_fp8_block32_sm90_hybrid(
     output_dtype: torch.dtype,
     input_scale: Optional[torch.Tensor],
 ) -> bool:
-    # Check static layer/config properties before inspecting M so non-block32
-    # layers (e.g. [128, 128]) short-circuit without introducing dynamic-M
-    # torch.compile guards.
-    if not (
-        list(block_size) == [32, 32]
-        and output_dtype == torch.bfloat16
-        and get_fp8_gemm_runner_backend().is_auto()
-        and is_h20()
-    ):
-        return False
-    if _is_batch_invariant_or_deterministic():
+    """Static (M-independent) eligibility checks for the H20 block-32 hybrid op."""
+    block_n, block_k = block_size
+    if block_n != 32 or block_k != 32 or output_dtype != torch.bfloat16:
         return False
     if input_scale is not None:
-        if not use_fp8_block32_sm90_gemm(
+        return use_fp8_block32_sm90_gemm(
             input_2d, weight, input_scale, weight_scale, block_size, output_dtype
-        ):
-            return False
-    elif not (
+        )
+    return (
         supports_fp8_block32_sm90_weight(weight, weight_scale, block_size, output_dtype)
         and input_2d.is_cuda
         and input_2d.dtype == torch.bfloat16
         and input_2d.is_contiguous()
         and input_2d.device == weight.device
         and input_2d.shape[1] == weight.shape[1]
+    )
+
+
+def _run_h20_block32_hybrid_fp8_linear(
+    out: torch.Tensor,
+    input_2d: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    input_scale: Optional[torch.Tensor],
+    act_scale_ue8m0: bool,
+) -> None:
+    m = input_2d.shape[0]
+    if m == 0:
+        return
+    n, k = weight.shape
+    if (
+        not is_batch_invariant_or_deterministic()
+        and prefers_fp8_block32_sm90_over_deepgemm(m, n, k)
     ):
-        return False
-    return prefers_fp8_block32_sm90_over_deepgemm(
-        input_2d.shape[0], weight.shape[0], weight.shape[1]
+        if input_scale is None:
+            # Keep group-quant eps=1e-10 when K == 32 and act_scale_ue8m0=False:
+            # sglang_per_token_group_quant_fp8 shortcuts K == group_size to
+            # whole-row quant unless column_major_scales or scale_ue8m0 is set.
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d,
+                32,
+                column_major_scales=(not act_scale_ue8m0 and k == 32),
+                scale_ue8m0=act_scale_ue8m0,
+            )
+        else:
+            q_input, x_scale = input_2d, input_scale
+        fp8_block32_sm90_gemm(
+            q_input, weight, x_scale, weight_scale, out=out, validate=False
+        )
+        return
+    deepgemm_w8a8_block_fp8_linear_with_fallback(
+        input_2d,
+        weight,
+        [32, 32],
+        weight_scale,
+        input_scale=input_scale,
+        act_scale_ue8m0=act_scale_ue8m0,
+        output=out,
+    )
+
+
+# Wrap the M-dependent H20 block-32 hybrid dispatch as a custom op so
+# torch.compile / piecewise CUDA graphs never specialize or guard on M.
+@register_custom_op(
+    op_name="h20_block32_hybrid_fp8_linear",
+    mutates_args=["out"],
+)
+def _h20_block32_hybrid_fp8_linear_op(
+    out: torch.Tensor,
+    input_2d: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    input_scale: Optional[torch.Tensor],
+    act_scale_ue8m0: bool,
+) -> None:
+    _run_h20_block32_hybrid_fp8_linear(
+        out, input_2d, weight, weight_scale, input_scale, act_scale_ue8m0
     )
 
 
@@ -1882,6 +1922,7 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     act_scale_ue8m0: bool = False,
     weight_bf16: Optional[torch.Tensor] = None,
     output: Optional[torch.Tensor] = None,
+    enable_h20_block32_hybrid: bool = False,
 ) -> torch.Tensor:
     """``output``: optional caller-owned storage of the result's shape. DeepGEMM
     writes a contiguous bf16 one directly; every other case computes and copies."""
@@ -1922,29 +1963,25 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
         if bias is not None:
             result += bias
         return _finish(result.view(*input.shape[:-1], weight.shape[0]))
-    if _use_fp8_block32_sm90_hybrid(
+    if enable_h20_block32_hybrid and _can_use_h20_block32_hybrid_static(
         input_2d, weight, weight_scale, block_size, output_dtype, input_scale
     ):
-        if input_scale is None:
-            # Keep group-quant eps=1e-10 when K == 32 and act_scale_ue8m0=False:
-            # sglang_per_token_group_quant_fp8 shortcuts K == group_size to
-            # whole-row quant unless column_major_scales or scale_ue8m0 is set.
-            q_input, x_scale = sglang_per_token_group_quant_fp8(
-                input_2d,
-                32,
-                column_major_scales=(not act_scale_ue8m0 and input_2d.shape[1] == 32),
-                scale_ue8m0=act_scale_ue8m0,
+        direct_same_device = direct and gemm_out.device == input_2d.device
+        target_out = (
+            gemm_out
+            if direct_same_device
+            else input_2d.new_empty(
+                (input_2d.shape[0], weight.shape[0]), dtype=torch.bfloat16
             )
-        else:
-            q_input, x_scale = input_2d, input_scale
-        result = fp8_block32_sm90_gemm(
-            q_input, weight, x_scale, weight_scale, out=gemm_out, validate=False
+        )
+        _h20_block32_hybrid_fp8_linear_op(
+            target_out, input_2d, weight, weight_scale, input_scale, act_scale_ue8m0
         )
         if bias is not None:
-            result += bias
-        if direct:
+            target_out += bias
+        if direct_same_device:
             return output
-        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
+        return _finish(target_out.view(*input.shape[:-1], weight.shape[0]))
 
     # DeepGEMM accepts a partial final K block when both operands carry ceil(K / 128)
     # scales; its TMA descriptors need 16-byte-aligned base pointers and fp8 row strides.

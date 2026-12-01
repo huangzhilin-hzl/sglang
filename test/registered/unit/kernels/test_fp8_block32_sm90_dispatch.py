@@ -788,90 +788,80 @@ class TestW8A8BlockFp8MatmulTritonDispatch(CustomTestCase):
 
 
 class TestDeepGemmHybridLinearRoutingCpu(CustomTestCase):
-    """CPU mock tests covering fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback."""
+    """CPU mock tests covering dispatch_w8a8_block_fp8_linear and H20 hybrid op."""
 
-    def test_hybrid_routing_respects_backend_opt_out_and_k32_quant(self):
+    def test_dispatch_binds_h20_hybrid_once_and_static_check_skips_m(self):
+        from functools import partial
+
+        from sglang.srt.layers import deep_gemm_wrapper
         from sglang.srt.layers.quantization import fp8_utils
         from sglang.srt.layers.quantization.fp8_utils import Fp8GemmRunnerBackend
 
+        # 1. dispatch_w8a8_block_fp8_linear enables H20 hybrid only for SM90
+        # block-32 + auto + H20 + non-deterministic/batch-invariant.
+        for backend, on_h20, opt_out, expected_hybrid in (
+            (Fp8GemmRunnerBackend.AUTO, True, False, True),
+            (Fp8GemmRunnerBackend.AUTO, True, True, False),
+            (Fp8GemmRunnerBackend.AUTO, False, False, False),
+            (Fp8GemmRunnerBackend.DEEP_GEMM, True, False, False),
+        ):
+            with (
+                self.subTest(backend=backend, on_h20=on_h20, opt_out=opt_out),
+                patch.object(deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+                patch.object(
+                    fp8_utils,
+                    "get_platform",
+                    return_value=SimpleNamespace(is_sm90=True, is_sm100=False),
+                ),
+                patch.object(
+                    fp8_utils, "get_fp8_gemm_runner_backend", return_value=backend
+                ),
+                patch.object(fp8_utils, "is_h20", return_value=on_h20),
+                patch.object(
+                    fp8_utils,
+                    "is_batch_invariant_or_deterministic",
+                    return_value=opt_out,
+                ),
+            ):
+                fn = fp8_utils.dispatch_w8a8_block_fp8_linear(
+                    weight_block_size=[32, 32], act_scale_ue8m0=True
+                )
+                self.assertIsInstance(fn, partial)
+                self.assertIs(
+                    fn.func, fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback
+                )
+                self.assertEqual(
+                    bool(fn.keywords.get("enable_h20_block32_hybrid", False)),
+                    expected_hybrid,
+                )
+
+        # 2. Static eligibility check must reject [128, 128] without inspecting M.
         h20 = _cuda_arch(9, 0, 78, "NVIDIA H20")
-        h200 = _cuda_arch(9, 0, 132, "NVIDIA H200")
         x_bf16 = _fake_tensor((8, 5120), dtype=torch.bfloat16, device="cuda:0")
         w = _fake_tensor((576, 5120), dtype=torch.float8_e4m3fn, device="cuda:0")
         w_s = _fake_tensor(
             (576 // 32, 5120 // 32), dtype=torch.float32, device="cuda:0"
         )
-
-        # 1. Non-block32 (e.g. [128, 128]) must short-circuit before inspecting M
-        # so torch.compile does not specialize block-128 graphs on M thresholds.
         with (
             patch.object(arch_module, "_DEVICE_ARCH", h20),
-            patch.object(fp8_utils, "is_h20", return_value=True),
-            patch.object(
-                fp8_utils,
-                "get_fp8_gemm_runner_backend",
-                return_value=Fp8GemmRunnerBackend.AUTO,
-            ),
             patch.object(
                 fp8_utils,
                 "prefers_fp8_block32_sm90_over_deepgemm",
-                side_effect=AssertionError("M heuristic called for block-128"),
+                side_effect=AssertionError("M heuristic called during static check"),
             ),
         ):
             self.assertFalse(
-                fp8_utils._use_fp8_block32_sm90_hybrid(
+                fp8_utils._can_use_h20_block32_hybrid_static(
                     x_bf16, w, w_s, [128, 128], torch.bfloat16, None
                 )
             )
-
-        # 2. Explicit --fp8-gemm-backend=deep_gemm must NOT route to Triton hybrid.
-        with (
-            patch.object(arch_module, "_DEVICE_ARCH", h20),
-            patch.object(fp8_utils, "is_h20", return_value=True),
-            patch.object(
-                fp8_utils,
-                "get_fp8_gemm_runner_backend",
-                return_value=Fp8GemmRunnerBackend.DEEP_GEMM,
-            ),
-            patch.object(
-                fp8_utils, "_is_batch_invariant_or_deterministic", return_value=False
-            ),
-        ):
-            self.assertFalse(
-                fp8_utils._use_fp8_block32_sm90_hybrid(
+            self.assertTrue(
+                fp8_utils._can_use_h20_block32_hybrid_static(
                     x_bf16, w, w_s, [32, 32], torch.bfloat16, None
                 )
             )
 
-        # 2. Auto on H20 enables hybrid; H200 and deterministic/batch-invariant disable it.
-        for arch, on_h20, opt_out, expected in (
-            (h20, True, False, True),
-            (h20, True, True, False),
-            (h200, False, False, False),
-        ):
-            with (
-                self.subTest(arch=arch.name, opt_out=opt_out),
-                patch.object(arch_module, "_DEVICE_ARCH", arch),
-                patch.object(fp8_utils, "is_h20", return_value=on_h20),
-                patch.object(
-                    fp8_utils,
-                    "get_fp8_gemm_runner_backend",
-                    return_value=Fp8GemmRunnerBackend.AUTO,
-                ),
-                patch.object(
-                    fp8_utils,
-                    "_is_batch_invariant_or_deterministic",
-                    return_value=opt_out,
-                ),
-            ):
-                self.assertEqual(
-                    fp8_utils._use_fp8_block32_sm90_hybrid(
-                        x_bf16, w, w_s, [32, 32], torch.bfloat16, None
-                    ),
-                    expected,
-                )
-
-    def test_hybrid_branch_direct_output_bias_prequant_and_k32_quant(self):
+    def test_hybrid_op_direct_output_bias_prequant_k32_and_deepgemm_fallback(self):
         from sglang.srt.layers.quantization import fp8_utils
 
         # Direct output + bias + BF16 K=32 (must pass column_major_scales=True when ue8m0=False).
@@ -895,7 +885,22 @@ class TestDeepGemmHybridLinearRoutingCpu(CustomTestCase):
 
         with (
             patch.object(fp8_utils, "_use_fp8_block_gemv", return_value=False),
-            patch.object(fp8_utils, "_use_fp8_block32_sm90_hybrid", return_value=True),
+            patch.object(
+                fp8_utils, "_can_use_h20_block32_hybrid_static", return_value=True
+            ),
+            patch.object(
+                fp8_utils,
+                "_h20_block32_hybrid_fp8_linear_op",
+                side_effect=fp8_utils._run_h20_block32_hybrid_fp8_linear,
+            ),
+            patch.object(
+                fp8_utils, "is_batch_invariant_or_deterministic", return_value=False
+            ),
+            patch.object(
+                fp8_utils,
+                "prefers_fp8_block32_sm90_over_deepgemm",
+                return_value=True,
+            ),
             patch.object(
                 fp8_utils,
                 "sglang_per_token_group_quant_fp8",
@@ -916,6 +921,7 @@ class TestDeepGemmHybridLinearRoutingCpu(CustomTestCase):
                 bias=bias,
                 act_scale_ue8m0=False,
                 output=out_buf,
+                enable_h20_block32_hybrid=True,
             )
             self.assertIs(res, out_buf)
             torch.testing.assert_close(
@@ -931,7 +937,22 @@ class TestDeepGemmHybridLinearRoutingCpu(CustomTestCase):
         # Pre-quantized input must skip quantization and pass input_scale directly.
         with (
             patch.object(fp8_utils, "_use_fp8_block_gemv", return_value=False),
-            patch.object(fp8_utils, "_use_fp8_block32_sm90_hybrid", return_value=True),
+            patch.object(
+                fp8_utils, "_can_use_h20_block32_hybrid_static", return_value=True
+            ),
+            patch.object(
+                fp8_utils,
+                "_h20_block32_hybrid_fp8_linear_op",
+                side_effect=fp8_utils._run_h20_block32_hybrid_fp8_linear,
+            ),
+            patch.object(
+                fp8_utils, "is_batch_invariant_or_deterministic", return_value=False
+            ),
+            patch.object(
+                fp8_utils,
+                "prefers_fp8_block32_sm90_over_deepgemm",
+                return_value=True,
+            ),
             patch.object(
                 fp8_utils,
                 "sglang_per_token_group_quant_fp8",
@@ -948,17 +969,36 @@ class TestDeepGemmHybridLinearRoutingCpu(CustomTestCase):
                 w_s_32,
                 input_scale=s_stub,
                 bias=bias,
+                enable_h20_block32_hybrid=True,
             )
             torch.testing.assert_close(
                 res, torch.full((4, 64), 5.0, dtype=torch.bfloat16)
             )
             mock_gemm.assert_called_once()
 
-        # When hybrid declines (e.g. deterministic/explicit deep_gemm), routes to DeepGEMM.
-        dg_out = torch.full((4, 64), 7.0, dtype=torch.bfloat16)
+        # When M heuristic declines (e.g. large M) inside the custom op, falls back to DeepGEMM.
+        def _fake_dg(A, B, As, Bs, block_size, output_dtype, output=None):
+            output.fill_(7.0)
+            return output
+
         with (
             patch.object(fp8_utils, "_use_fp8_block_gemv", return_value=False),
-            patch.object(fp8_utils, "_use_fp8_block32_sm90_hybrid", return_value=False),
+            patch.object(
+                fp8_utils, "_can_use_h20_block32_hybrid_static", return_value=True
+            ),
+            patch.object(
+                fp8_utils,
+                "_h20_block32_hybrid_fp8_linear_op",
+                side_effect=fp8_utils._run_h20_block32_hybrid_fp8_linear,
+            ),
+            patch.object(
+                fp8_utils, "is_batch_invariant_or_deterministic", return_value=False
+            ),
+            patch.object(
+                fp8_utils,
+                "prefers_fp8_block32_sm90_over_deepgemm",
+                return_value=False,
+            ),
             patch.object(fp8_utils, "_deepgemm_block_fp8_supported", return_value=True),
             patch.object(
                 fp8_utils, "_ue8m0_deepgemm_skips_block32", return_value=False
@@ -966,10 +1006,10 @@ class TestDeepGemmHybridLinearRoutingCpu(CustomTestCase):
             patch.object(
                 fp8_utils,
                 "fp8_block32_sm90_gemm",
-                side_effect=AssertionError("hybrid ran when declined"),
+                side_effect=AssertionError("hybrid ran when M heuristic declined"),
             ),
             patch.object(
-                fp8_utils, "w8a8_block_fp8_matmul_deepgemm", return_value=dg_out
+                fp8_utils, "w8a8_block_fp8_matmul_deepgemm", side_effect=_fake_dg
             ) as mock_dg,
         ):
             res = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
@@ -978,8 +1018,11 @@ class TestDeepGemmHybridLinearRoutingCpu(CustomTestCase):
                 [32, 32],
                 w_s_32,
                 input_scale=s_stub,
+                enable_h20_block32_hybrid=True,
             )
-            torch.testing.assert_close(res, dg_out, rtol=0, atol=0)
+            torch.testing.assert_close(
+                res, torch.full((4, 64), 7.0, dtype=torch.bfloat16), rtol=0, atol=0
+            )
             mock_dg.assert_called_once()
 
 
