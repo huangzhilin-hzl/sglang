@@ -1,0 +1,22 @@
+python/sglang/srt/weight_cache/daemon.py
+  h_65d95dfcbf63bf 66,68,70,672-691
+python/sglang/srt/weight_cache/ipc_loader.py
+  h_65d95dfcbf63bf 30,36,580-581,637-644
+python/sglang/srt/weight_cache/protocol.py
+  h_65d95dfcbf63bf 28,208-236
+test/registered/unit/model_loader/test_weight_cache_protocol.py
+  h_65d95dfcbf63bf 8,24,26-28,33,35-36,40,157-349,469-524
+test/registered/unit/model_loader/test_weight_cache_vmm_fd.py
+  h_65d95dfcbf63bf 44-49,856-860
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4ed7701df423fd2ede9efc348bd2d7e7c9d945e8",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
