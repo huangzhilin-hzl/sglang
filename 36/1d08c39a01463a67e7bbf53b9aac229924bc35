@@ -3,10 +3,10 @@ test/registered/kernels/ops/gemm/test_fp8_block32_sm90.py
 python/sglang/kernels/ops/gemm/fp8_block32_sm90.py
   h_65d95dfcbf63bf 1-715
 test/registered/unit/kernels/test_fp8_block32_sm90_dispatch.py
-  h_65d95dfcbf63bf 1-352,354-380,382-390,392-397
+  h_65d95dfcbf63bf 1-352,1-2,3-320,322-335,338-348,354-380,354-360,362-369,370-373,375-376,377-378,380,382-390,382-383,389,392-397,394-397
   h_65d95dfcbf63bf 353,381,391
 python/sglang/kernels/ops/gemm/fp8_kernel.py
-  h_65d95dfcbf63bf 11-14,630-634,636-649,664
+  h_65d95dfcbf63bf 11-14,630-634,636-649,637-642,645-649,664
   h_65d95dfcbf63bf 635
 python/sglang/kernels/ops/gemm/__init__.py
   h_65d95dfcbf63bf 675-682
