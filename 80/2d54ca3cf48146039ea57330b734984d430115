@@ -1,0 +1,34 @@
+.github/workflows/_pr-test-simulator-cpu.yml
+  h_65d95dfcbf63bf 18-21,118-121,133,136-139
+.github/workflows/pr-test-extra.yml
+  h_65d95dfcbf63bf 157,163
+tools/sglang-simulator/README.md
+  h_65d95dfcbf63bf 126-127,477-524,647,655
+tools/sglang-simulator/src/sglang_simulator/compat.py
+  h_65d95dfcbf63bf 21-22,85,89-92
+tools/sglang-simulator/src/sglang_simulator/simulation/sglang/disaggregation.py
+  h_65d95dfcbf63bf 1,3-5,8-17,19,22-124,127-143,146-517,532-550,557-564,577-599,602-609,623-634,647-649,679,685-686,702
+tools/sglang-simulator/src/sglang_simulator/simulation/sglang/hook_bootstrap.py
+  h_65d95dfcbf63bf 104,113-114
+tools/sglang-simulator/src/sglang_simulator/simulation/sglang/kv_transfer.py
+  h_65d95dfcbf63bf 173-176
+tools/sglang-simulator/src/sglang_simulator/simulation/sglang/launch_server.py
+  h_65d95dfcbf63bf 75,78,110-112
+tools/sglang-simulator/test/test_pd_bench_runner.py
+  h_65d95dfcbf63bf 114
+tools/sglang-simulator/test/test_simulation_pd_blocking_e2e.py
+  h_65d95dfcbf63bf 1-126
+tools/sglang-simulator/test/test_simulation_sglang_serving.py
+  h_65d95dfcbf63bf 127,138
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "802d54ca3cf48146039ea57330b734984d430115",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
