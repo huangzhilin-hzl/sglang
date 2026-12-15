@@ -250,7 +250,8 @@ def test_sm90_verify_launch_config_is_narrow():
     assert _select_recurrent_launch_config(64, 4, 8, 128, 128, False, True) == (4, 1)
     assert _select_recurrent_launch_config(65, 16, 32, 128, 128, False, True) == (32, 1)
     assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, False) == (32, 1)
-    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, True, True) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, True, True) == (8, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, True, False) == (32, 1)
     assert _select_recurrent_launch_config(1, 16, 32, 64, 64, False, True) == (32, 1)
 
 

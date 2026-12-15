@@ -36,6 +36,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl, is_hip_runtime
 from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
     kda_verify_gfx950,
@@ -46,6 +47,12 @@ from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
 # benchmark/kernels/bench_kda_verify_sweep.py; any power of two is
 # numerics-safe at num_warps=4 (bit-exact vs the BV=32 original).
 KDA_VERIFY_BLOCK_V = 4
+# SM90 V-tile widths: BV=4 over-duplicates per-head Q/K conv work on 78-132 SM
+# Hopper parts. Measured bit-exact speedups vs BV=4 on SM90: BV=16 gives
+# 1.1x-2.4x on dense verify; ReplaySSM ring drops snapshot stores and wins
+# another 25-30% at BV=32 once B * HV >= 64 (256+ CTAs).
+KDA_VERIFY_BLOCK_V_SM90 = 16
+KDA_VERIFY_BLOCK_V_SM90_RING = 32
 # gfx950 V-tile width for the measured GLM TP4 shapes: wider tiles share the q/k
 # convolution across more lanes
 KDA_VERIFY_BLOCK_V_HIP = 16
@@ -136,6 +143,7 @@ def fused_kda_conv_gating_verify_kernel(
     CACHE_RING: tl.constexpr = False,
     ring_indices=None,
     SEPARATE_RING_INDEX: tl.constexpr = False,
+    STREAMING_CACHE_STORE: tl.constexpr = False,
 ):
     # PDL: overlap prologue with the tail of the producer qkv-projection GEMM;
     # every global load (conv_state_indices, mixed_qkv, weights) happens after
@@ -229,6 +237,7 @@ def fused_kda_conv_gating_verify_kernel(
         iw_idx = tl.load(inter_state_indices + i_n).to(tl.int64)
 
     b_A_log = tl.load(A_log + i_hv).to(tl.float32)
+    b_exp_A = tl.exp(b_A_log)
     b_dt_bias = tl.load(dt_bias + i_hv * K + o_k, mask=mask_k, other=0.0).to(tl.float32)
 
     for t in _verify_step_range(T):
@@ -331,7 +340,7 @@ def fused_kda_conv_gating_verify_kernel(
 
         gx = b_a + b_dt_bias
         if USE_LOWER_BOUND:
-            b_g = lower_bound * tl.sigmoid(tl.exp(b_A_log) * gx)
+            b_g = lower_bound * tl.sigmoid(b_exp_A * gx)
         else:
             beta_x = softplus_beta * gx
             softplus_x = tl.where(
@@ -339,7 +348,7 @@ def fused_kda_conv_gating_verify_kernel(
                 (1.0 / softplus_beta) * tl.log(1.0 + tl.exp(beta_x)),
                 gx,
             )
-            b_g = -tl.exp(b_A_log) * softplus_x
+            b_g = -b_exp_A * softplus_x
 
         b_beta = 1.0 / (1.0 + tl.exp(-b_b))
 
@@ -424,7 +433,17 @@ def fused_kda_conv_gating_verify_kernel(
                     + o_v[None, :] * K
                     + o_k[:, None]
                 )
-                tl.store(cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h)
+                if STREAMING_CACHE_STORE:
+                    tl.store(
+                        cache_ptr,
+                        b_h.to(cache_ptr.dtype.element_ty),
+                        mask=mask_h,
+                        cache_modifier=".cs",
+                    )
+                else:
+                    tl.store(
+                        cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h
+                    )
 
     # No conv-state writeback: every V tile reads the same Q/K history, so a
     # tile in a later wave would read what i_v == 0 had overwritten.
@@ -433,6 +452,52 @@ def fused_kda_conv_gating_verify_kernel(
 # The gfx950 FlyDSL kernel replaces the Triton ring path when it supports the call.
 KDA_VERIFY_GFX950 = True
 KDA_VERIFY_GFX950_BLOCK_V = None
+
+
+def _select_conv_verify_block_v(
+    B: int,
+    H: int,
+    HV: int,
+    K: int,
+    V: int,
+    T: int,
+    num_warps: int,
+    cache_ring: bool,
+    conv_weight_dtype: torch.dtype,
+) -> int:
+    v_pow2 = triton.next_power_of_2(V)
+    if (
+        is_hip_runtime()
+        and cache_ring
+        and num_warps == 1
+        and T == 6
+        and H == HV == 16
+        and K == V == 128
+        and conv_weight_dtype == torch.float32
+        and B <= 16
+    ):
+        # ReplaySSM ring on MI355X, us per call vs the unfused pair: B2 12.5 vs 13.1,
+        # B6 16.1 vs 18.3, B12 23.0 vs 24.7, B16 25.3 vs 26.9.
+        return 8 if B <= 4 else 16 if B <= 8 else 32
+    if (
+        is_hip_runtime()
+        and num_warps == 1
+        and T in (6, 8)
+        and H == HV == 16
+        and K == V == 128
+        and conv_weight_dtype == torch.float32
+        and 3 <= B <= 16
+    ):
+        return KDA_VERIFY_BLOCK_V_HIP
+    cuda_arch = current_arch().cuda
+    if cuda_arch is not None and cuda_arch.is_sm(9, 0) and K == 128 and V == 128:
+        bv = (
+            KDA_VERIFY_BLOCK_V_SM90_RING
+            if (cache_ring and not torch.compiler.is_compiling() and B * HV >= 64)
+            else KDA_VERIFY_BLOCK_V_SM90
+        )
+        return min(v_pow2, bv)
+    return min(v_pow2, KDA_VERIFY_BLOCK_V)
 
 
 def fused_kda_conv_gating_verify(
@@ -508,30 +573,17 @@ def fused_kda_conv_gating_verify(
     # BV=128 (the norm-fusion single-tile probe) measured 2x slower -- folding
     # the gated RMSNorm into this kernel's epilogue is a dead end; it is
     # PDL-chained behind this kernel instead (see fused_norm_gate.py).
-    BV = min(triton.next_power_of_2(V), KDA_VERIFY_BLOCK_V)
-    if (
-        is_hip_runtime()
-        and num_warps == 1
-        and T in (6, 8)
-        and H == HV == 16
-        and K == V == 128
-        and conv_weight.dtype == torch.float32
-        and 3 <= B <= 16
-    ):
-        BV = KDA_VERIFY_BLOCK_V_HIP
-    if (
-        is_hip_runtime()
-        and cache_ring
-        and num_warps == 1
-        and T == 6
-        and H == HV == 16
-        and K == V == 128
-        and conv_weight.dtype == torch.float32
-        and B <= 16
-    ):
-        # ReplaySSM ring on MI355X, us per call vs the unfused pair: B2 12.5 vs 13.1,
-        # B6 16.1 vs 18.3, B12 23.0 vs 24.7, B16 25.3 vs 26.9.
-        BV = 8 if B <= 4 else 16 if B <= 8 else 32
+    BV = _select_conv_verify_block_v(
+        B=B,
+        H=H,
+        HV=HV,
+        K=K,
+        V=V,
+        T=T,
+        num_warps=num_warps,
+        cache_ring=cache_ring,
+        conv_weight_dtype=conv_weight.dtype,
+    )
     NV = triton.cdiv(V, BV)
 
     a2 = a.reshape(seq_len, HV * K)
@@ -712,6 +764,7 @@ def fused_kda_conv_gating_verify(
         CACHE_RING=cache_ring,
         ring_indices=ring_indices if ring_indices is not None else cache_indices,
         SEPARATE_RING_INDEX=ring_indices is not None,
+        STREAMING_CACHE_STORE=not is_hip_runtime(),
         # num_warps=1 matches the reference kernels' reduction order exactly;
         # higher values must be re-validated for bit-exactness before use.
         num_warps=num_warps,

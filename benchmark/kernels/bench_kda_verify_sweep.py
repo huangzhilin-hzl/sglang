@@ -190,11 +190,54 @@ def check_ring_bitwise(B, T, H, HV, K, V, lower_bound=None):
         assert torch.equal(ref[name], fus[name]), f"ring mismatch: {name}"
 
 
-def run_modes(args, label_extra=""):
+def run_modes(args, label_extra="", bv_override=None):
+    if bv_override is not None:
+        bv_desc = f"BV={bv_override}"
+    else:
+        num_warps = 1 if fused_mod.is_hip_runtime() else 4
+        b0 = args.batch_sizes[0]
+        b_last = args.batch_sizes[-1]
+        bv_dense = fused_mod._select_conv_verify_block_v(
+            b0,
+            args.heads,
+            args.hv_heads,
+            args.head_k_dim,
+            args.head_v_dim,
+            args.draft_tokens,
+            num_warps,
+            False,
+            _DTYPE,
+        )
+        bv_ring_lo = fused_mod._select_conv_verify_block_v(
+            b0,
+            args.heads,
+            args.hv_heads,
+            args.head_k_dim,
+            args.head_v_dim,
+            args.draft_tokens,
+            num_warps,
+            True,
+            _DTYPE,
+        )
+        bv_ring_hi = fused_mod._select_conv_verify_block_v(
+            b_last,
+            args.heads,
+            args.hv_heads,
+            args.head_k_dim,
+            args.head_v_dim,
+            args.draft_tokens,
+            num_warps,
+            True,
+            _DTYPE,
+        )
+        ring_desc = (
+            str(bv_ring_lo) if bv_ring_lo == bv_ring_hi else f"{bv_ring_lo}/{bv_ring_hi}"
+        )
+        bv_desc = f"BV=dense:{bv_dense},ring:{ring_desc}"
     print(
         f"H={args.heads} HV={args.hv_heads} K={args.head_k_dim} V={args.head_v_dim} "
         f"T={args.draft_tokens} gate={'safe' if args.lower_bound is not None else 'std'} "
-        f"BV={fused_mod.KDA_VERIFY_BLOCK_V}{label_extra}"
+        f"{bv_desc}{label_extra}"
     )
     header = f"{'B':>4}  " + "".join(f"{m:>14}" for m in args.modes)
     print(header)
@@ -273,12 +316,15 @@ def main():
             "fused+ring",
         ]
         default_bv = fused_mod.KDA_VERIFY_BLOCK_V
+        default_select = fused_mod._select_conv_verify_block_v
         try:
             for bv in (2, 4, 8, 16, 32):
                 fused_mod.KDA_VERIFY_BLOCK_V = bv
-                run_modes(args, label_extra=" (BV sweep)")
+                fused_mod._select_conv_verify_block_v = lambda *a, _bv=bv, **kw: _bv
+                run_modes(args, label_extra=" (BV sweep)", bv_override=bv)
         finally:
             fused_mod.KDA_VERIFY_BLOCK_V = default_bv
+            fused_mod._select_conv_verify_block_v = default_select
 
 
 if __name__ == "__main__":
