@@ -2764,7 +2764,10 @@ class KimiK3DeltaAttention(nn.Module):
         self._kda_fused_decode_ready = True
 
     def forward_qkvbfg_fused(
-        self, hidden_states: torch.Tensor, defer_f_b: bool = False
+        self,
+        hidden_states: torch.Tensor,
+        defer_f_b: bool = False,
+        forward_batch: Optional[ForwardBatch] = None,
     ):
         if self.use_full_rank_gate:
             if self._bfa_w is not None:
@@ -2833,6 +2836,42 @@ class KimiK3DeltaAttention(nn.Module):
                     else gemm(bfa[..., :n_fa], self._bfa_f_b_w)
                 )
                 beta = bfa[..., n_fa : n_fa + n_b]
+            elif (
+                self._bfa_alt_stream is not None
+                and get_is_capture_mode()
+                and not torch.compiler.is_compiling()
+                and forward_batch is not None
+                and (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
+                )
+                and 0 < hidden_states.shape[0] <= self._bfa_bs_limit
+            ):
+                alt = self._bfa_alt_stream
+                cur = torch.cuda.current_stream(hidden_states.device)
+                if cur != alt and alt.device == hidden_states.device:
+                    capturing = torch.cuda.is_current_stream_capturing()
+                    alt.wait_stream(cur)
+                    if not capturing:
+                        hidden_states.record_stream(alt)
+                    try:
+                        qkv, g_proj_states = _qkvg_forward(self, hidden_states)
+                        with torch.cuda.stream(alt):
+                            beta = self.b_proj(hidden_states)[0]
+                            f_a = self.f_a_proj(hidden_states)[0]
+                            forget_gate = (
+                                f_a if defer_f_b else self.f_b_proj(f_a)[0]
+                            )
+                    finally:
+                        cur.wait_stream(alt)
+                    if not capturing:
+                        beta.record_stream(cur)
+                        forget_gate.record_stream(cur)
+                else:
+                    qkv, g_proj_states = _qkvg_forward(self, hidden_states)
+                    beta = self.b_proj(hidden_states)[0]
+                    f_a = self.f_a_proj(hidden_states)[0]
+                    forget_gate = f_a if defer_f_b else self.f_b_proj(f_a)[0]
             else:
                 qkv, g_proj_states = _qkvg_forward(self, hidden_states)
                 beta = self.b_proj(hidden_states)[0]
@@ -2863,7 +2902,7 @@ class KimiK3DeltaAttention(nn.Module):
         )
         if self.do_fuse_qkvbfg or self.use_full_rank_gate:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
-                hidden_states, defer_f_b=defer_f_b
+                hidden_states, defer_f_b=defer_f_b, forward_batch=forward_batch
             )
         else:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(

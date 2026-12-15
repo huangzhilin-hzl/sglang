@@ -35,6 +35,7 @@ from sglang.srt.eplb.expert_distribution import (
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention import vision_utils
+from sglang.srt.layers.attention.linear.utils import DualStreamProjectionOverlap
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv2dLayer
@@ -631,9 +632,11 @@ class Glm5NextLinearAttention(nn.Module):
         rms_norm_eps: float = 1e-5,
         prefix: str = "",
         reduce_results: bool = False,
+        alt_stream: Optional[torch.cuda.Stream] = None,
         **kwargs,
     ) -> None:
         super().__init__()
+        self._proj_overlap = DualStreamProjectionOverlap(alt_stream)
         head_shard_size = linear_attn_tp_size()
         head_parallel_group = linear_attn_parallel_group()
 
@@ -907,9 +910,7 @@ class Glm5NextLinearAttention(nn.Module):
             "decode buffers; update weights with the default load format."
         )
 
-    def forward_qkvbfg(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
-        qkv, _ = self.qkv_proj(hidden_states)
-
+    def _forward_bfg(self, hidden_states: torch.Tensor):
         if self.fuse_bfg:
             fused_states = self.fused_bfg_a_proj(hidden_states)
             beta, fg_a_states = torch.split(fused_states, self.bfg_split_sizes, dim=-1)
@@ -920,7 +921,15 @@ class Glm5NextLinearAttention(nn.Module):
             beta = self.b_proj(hidden_states)[0]
             forget_gate = self.f_b_proj(self.f_a_proj(hidden_states)[0])[0]
             g_proj_states = self.g_b_proj(self.g_a_proj(hidden_states)[0])[0]
+        return beta, forget_gate, g_proj_states
 
+    def forward_qkvbfg(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
+        qkv, (beta, forget_gate, g_proj_states) = self._proj_overlap.run(
+            hidden_states,
+            forward_batch,
+            lambda: self.qkv_proj(hidden_states)[0],
+            lambda: self._forward_bfg(hidden_states),
+        )
         return (
             qkv,
             beta,
@@ -1041,6 +1050,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 prefix=f"{prefix}.self_attn",
                 rms_norm_eps=config.rms_norm_eps,
                 reduce_results=False,
+                alt_stream=alt_stream,
             )
         else:
             self.self_attn = DeepseekV2AttentionMLA(
