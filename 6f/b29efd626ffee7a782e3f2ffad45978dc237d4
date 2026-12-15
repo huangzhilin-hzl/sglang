@@ -1,0 +1,40 @@
+benchmark/kernels/bench_kda_verify_sweep.py
+  h_65d95dfcbf63bf 39-47,78-79,96,99-146,177,191,215-245,271-275,277-294,298-302,306,308-309,334-336,353-355,379,381
+python/sglang/kernels/jit/csrc/attention/kda_verify_sm90.cuh
+  h_65d95dfcbf63bf 1-1079
+python/sglang/kernels/ops/attention/__init__.py
+  h_65d95dfcbf63bf 754-760
+python/sglang/kernels/ops/attention/linear/fused_kda_conv_recurrent_verify.py
+  h_65d95dfcbf63bf 39,46-54,145-146,288,294,300,306,312,318,321-324,327-330,333-336,390,401,412,420,436-439,457-462,546-556,760-761
+python/sglang/kernels/ops/attention/linear/kda_verify_sm90.py
+  h_65d95dfcbf63bf 1-545
+python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+  h_65d95dfcbf63bf 1626-1628
+python/sglang/srt/layers/attention/linear/kda_backend.py
+  h_65d95dfcbf63bf 170,173-175,578-580,644-651,1354-1356,1358-1374,1703-1725
+python/sglang/srt/layers/attention/linear/kda_backend_sm90.py
+  h_65d95dfcbf63bf 1-165
+python/sglang/srt/layers/quantization/fp8_utils.py
+  h_65d95dfcbf63bf 1922-2004
+python/sglang/srt/models/glm5_next.py
+  h_65d95dfcbf63bf 78,980-992,996,1000-1036,1038-1042
+python/sglang/srt/models/kimi_k3.py
+  h_65d95dfcbf63bf 2883-2891,2893-2896,2900-2902,2906-2921
+python/sglang/srt/models/kimi_linear.py
+  h_65d95dfcbf63bf 51,617-625,627-636,638-677
+test/registered/kernels/ops/attention/test_fused_kda_conv_recurrent_verify.py
+  h_65d95dfcbf63bf 637-1028
+test/registered/kernels/ops/attention/test_kda_fused_verify_backend.py
+  h_65d95dfcbf63bf 407-576
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "6fb29efd626ffee7a782e3f2ffad45978dc237d4",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
