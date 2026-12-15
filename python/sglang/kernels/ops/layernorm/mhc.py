@@ -246,6 +246,29 @@ def _use_tilelang_mhc_post() -> bool:
     return envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() and not is_hip()
 
 
+def _use_cuda_mhc(
+    hc_mult: int,
+    hidden_size: int,
+    dtype: torch.dtype,
+    *aligned_tensors: torch.Tensor,
+    for_big_fuse: bool = False,
+) -> bool:
+    if torch.compiler.is_compiling():
+        return False
+    if for_big_fuse and is_batch_invariant_mode_enabled():
+        return False
+    from sglang.kernels.ops.layernorm.mhc_cuda import mhc_cuda_auto_dispatch_supported
+
+    if not mhc_cuda_auto_dispatch_supported(
+        hc_mult, hidden_size, dtype, for_big_fuse=for_big_fuse
+    ):
+        return False
+    return all(
+        t.is_cuda and t.is_contiguous() and (t.data_ptr() % 16 == 0)
+        for t in aligned_tensors
+    )
+
+
 FP32 = "float32"
 
 
@@ -841,7 +864,22 @@ def prewarm_mhc_pre(
         max_num_tokens, hc_mult * hidden_size
     )
 
-    logger.info("DeepSeek V4 MHC prenorm prewarm: %d n_splits buckets", len(buckets))
+    if not _use_cuda_mhc(hc_mult, hidden_size, residual.dtype, for_big_fuse=True):
+        logger.info(
+            "DeepSeek V4 MHC prenorm prewarm: %d n_splits buckets", len(buckets)
+        )
+    else:
+        from sglang.kernels.ops.layernorm.mhc_cuda import precompile_mhc_cuda
+
+        precompile_mhc_cuda(
+            hidden_size,
+            eps_outside_sqrt_variants=(False,),
+            with_norm_variants=(norm_weight is not None,),
+        )
+        logger.info(
+            "DeepSeek V4 MHC prenorm prewarm: %d n_splits buckets (+ SM90 CUDA JIT)",
+            len(buckets),
+        )
     with torch.inference_mode():
         for num_tokens in buckets:
             mhc_pre(
@@ -1096,7 +1134,43 @@ def mhc_pre(
             num_tokens, hidden_size, dtype=torch.bfloat16, device=residual.device
         )
 
-    if _use_deep_gemm_hc_prenorm():
+    # Preserve fixed-reduction batch invariance when deterministic mode is active.
+    # For small decode batches (<= 12), the native SM90 8-col XOR CUDA GEMM beats
+    # both DeepGEMM and TileLang split-K; for larger batches without DeepGEMM, it
+    # covers shapes unsupported by TileLang's split-K kernel (e.g. hidden=5120).
+    use_cuda_gemm = not is_batch_invariant_mode_enabled() and _use_cuda_mhc(
+        hc_mult, hidden_size, residual_flat.dtype, residual_flat, fn_flat
+    )
+    if use_cuda_gemm and num_tokens <= 12:
+        from sglang.kernels.ops.layernorm.mhc_cuda import (
+            choose_splitk_schedule,
+            mhc_pre_gemm_sqrsum_cuda,
+        )
+
+        rows_per_cta, num_threads, cuda_splits = choose_splitk_schedule(
+            num_tokens, hidden_size
+        )
+        gemm_out_mul = torch.empty(
+            cuda_splits,
+            num_tokens,
+            hc_mult3,
+            dtype=torch.float32,
+            device=residual.device,
+        )
+        gemm_out_sqrsum = torch.empty(
+            cuda_splits, num_tokens, dtype=torch.float32, device=residual.device
+        )
+        mhc_pre_gemm_sqrsum_cuda(
+            residual_flat,
+            fn_flat,
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            rows_per_cta=rows_per_cta,
+            num_threads=num_threads,
+        )
+        gemm_last_dim = hc_mult3
+        big_fuse_n_splits = cuda_splits
+    elif _use_deep_gemm_hc_prenorm():
         n_splits = _compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size)
 
         gemm_out_mul = torch.empty(
@@ -1117,6 +1191,39 @@ def mhc_pre(
         )
         gemm_last_dim = hc_mult3
         big_fuse_n_splits = n_splits
+    elif (
+        use_cuda_gemm
+        and num_tokens <= 2048
+        and hc_hidden_size not in (14336, 16384, 28672)
+    ):
+        from sglang.kernels.ops.layernorm.mhc_cuda import (
+            choose_splitk_schedule,
+            mhc_pre_gemm_sqrsum_cuda,
+        )
+
+        rows_per_cta, num_threads, cuda_splits = choose_splitk_schedule(
+            num_tokens, hidden_size
+        )
+        gemm_out_mul = torch.empty(
+            cuda_splits,
+            num_tokens,
+            hc_mult3,
+            dtype=torch.float32,
+            device=residual.device,
+        )
+        gemm_out_sqrsum = torch.empty(
+            cuda_splits, num_tokens, dtype=torch.float32, device=residual.device
+        )
+        mhc_pre_gemm_sqrsum_cuda(
+            residual_flat,
+            fn_flat,
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            rows_per_cta=rows_per_cta,
+            num_threads=num_threads,
+        )
+        gemm_last_dim = hc_mult3
+        big_fuse_n_splits = cuda_splits
     else:
         if num_tokens <= 2048:
             assert n_splits == 1
@@ -1187,6 +1294,7 @@ def mhc_pre(
             gemm_last_dim = hc_mult3
             big_fuse_n_splits = n_splits
 
+    norm_weight_bf = None
     if norm_weight is not None:
         assert norm_eps is not None, "norm_eps required when norm_weight is provided"
         assert norm_weight.shape == (hidden_size,), (
@@ -1199,6 +1307,46 @@ def mhc_pre(
         )
         if not norm_weight_bf.is_contiguous():
             norm_weight_bf = norm_weight_bf.contiguous()
+
+    aligned_big_fuse = (
+        (residual_flat, layer_input, norm_weight_bf)
+        if norm_weight_bf is not None
+        else (residual_flat, layer_input)
+    )
+    if (
+        _use_cuda_mhc(
+            hc_mult,
+            hidden_size,
+            residual_flat.dtype,
+            *aligned_big_fuse,
+            for_big_fuse=True,
+        )
+        and hc_scale.is_contiguous()
+        and hc_base.is_contiguous()
+        and gemm_out_mul.is_contiguous()
+        and gemm_out_sqrsum.is_contiguous()
+    ):
+        from sglang.kernels.ops.layernorm.mhc_cuda import mhc_pre_big_fuse_cuda
+
+        mhc_pre_big_fuse_cuda(
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            hc_scale,
+            hc_base,
+            residual_flat,
+            post_mix,
+            comb_mix,
+            layer_input,
+            rms_eps=rms_eps,
+            hc_pre_eps=hc_pre_eps,
+            hc_sinkhorn_eps=hc_sinkhorn_eps,
+            hc_post_mult_value=hc_post_mult_value,
+            sinkhorn_repeat=sinkhorn_repeat,
+            norm_weight=norm_weight_bf,
+            norm_eps=0.0 if norm_eps is None else norm_eps,
+            eps_outside_sqrt=eps_outside_sqrt,
+        )
+    elif norm_weight_bf is not None:
         mhc_pre_big_fuse_with_norm_tilelang(
             gemm_out_mul,
             gemm_out_sqrsum,
@@ -1329,6 +1477,14 @@ def mhc_post(
         comb_res_mix = strict_contiguous(comb_res_mix)
     out = torch.empty_like(residual)
     hidden_size = residual.shape[-1]
+    hc_mult = residual.shape[-2]
+    post_2d = post_layer_mix.squeeze(-1)
+    if _use_cuda_mhc(
+        hc_mult, hidden_size, residual.dtype, x, residual, post_2d, comb_res_mix, out
+    ):
+        from sglang.kernels.ops.layernorm.mhc_cuda import mhc_post_cuda
+
+        return mhc_post_cuda(x, residual, post_2d, comb_res_mix, out=out)
     # Small batches need more parallelism than one CTA per token.
     num_h_blocks = (
         hidden_size // math.gcd(hidden_size, 1024) if x.shape[0] <= 256 else 1
@@ -1336,10 +1492,10 @@ def mhc_post(
     mhc_post_tilelang(
         comb_res_mix,
         residual,
-        post_layer_mix.squeeze(-1),
+        post_2d,
         x,
         out,
-        residual.shape[-2],
+        hc_mult,
         hidden_size,
         num_h_blocks=num_h_blocks,
     )
@@ -1674,12 +1830,38 @@ def mhc_fused_post_pre(
         )
     x_flat = x.view(num_tokens, hidden_size)
 
-    # The scalar-FMA kernel wins only for small batches where launch
-    # overhead dominates; beyond the threshold DeepGEMM's tensor-core path wins.
-    fma_token_threshold = 32
+    comb_3d = comb_res_mix.view(num_tokens, hc_mult, hc_mult)
+    post_2d = post_layer_mix.view(num_tokens, hc_mult)
+    fn_3d = fn.view(hc_mult3, hc_mult, hidden_size)
+    use_cuda_fused = _use_cuda_mhc(
+        hc_mult,
+        hidden_size,
+        residual_flat.dtype,
+        comb_3d,
+        residual_flat,
+        post_2d,
+        x_flat,
+        fn_3d,
+    )
+
+    use_cuda_fused_fma = use_cuda_fused and not is_batch_invariant_mode_enabled()
+    # The scalar-FMA kernel wins for small batches where launch overhead dominates;
+    # when SM90 native CUDA post + DeepGEMM is active, the tensor-core path wins
+    # above 12 tokens; without DeepGEMM, native CUDA FMA beats TileLang through 32.
+    fma_token_threshold = (
+        12 if (use_cuda_fused_fma and _use_deep_gemm_hc_prenorm()) else 32
+    )
+    cuda_rows = cuda_threads = None
     if num_tokens <= fma_token_threshold:
-        tile_n = 2 if num_tokens < 8 else 3
-        n_splits = 8 if (num_tokens < 8 and hidden_size <= 4096) else 4
+        if use_cuda_fused_fma:
+            from sglang.kernels.ops.layernorm.mhc_cuda import choose_splitk_schedule
+
+            cuda_rows, cuda_threads, n_splits = choose_splitk_schedule(
+                num_tokens, hidden_size
+            )
+        else:
+            tile_n = 2 if num_tokens < 8 else 3
+            n_splits = 8 if (num_tokens < 8 and hidden_size <= 4096) else 4
     else:
         n_splits = _compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size)
 
@@ -1699,35 +1881,59 @@ def mhc_fused_post_pre(
     residual_cur = torch.empty_like(residual_flat)
 
     if num_tokens <= fma_token_threshold:
-        # Small-batch path: one TileLang launch computes hc_post, the bf16
-        # residual write, GEMM partials, and the RMS square-sum partials.
-        mhc_fused_post_pre_fma_tilelang(
-            comb_res_mix.view(num_tokens, hc_mult, hc_mult),
-            residual_flat,
-            post_layer_mix.view(num_tokens, hc_mult),
-            x_flat,
-            fn.view(hc_mult3, hc_mult, hidden_size),
-            gemm_out_mul,
-            gemm_out_sqrsum,
-            residual_cur,
-            hc_mult,
-            hidden_size,
-            hc_mult3,
-            tile_mix_outputs=tile_n,
-            split_k=n_splits,
-        )
+        if use_cuda_fused_fma and residual_cur.data_ptr() % 16 == 0:
+            from sglang.kernels.ops.layernorm.mhc_cuda import (
+                mhc_fused_post_pre_fma_cuda,
+            )
+
+            mhc_fused_post_pre_fma_cuda(
+                comb_3d,
+                residual_flat,
+                post_2d,
+                x_flat,
+                fn_3d,
+                gemm_out_mul,
+                gemm_out_sqrsum,
+                residual_cur,
+                rows_per_cta=cuda_rows,
+                num_threads=cuda_threads,
+            )
+        else:
+            # Small-batch fallback: one TileLang launch computes hc_post, the bf16
+            # residual write, GEMM partials, and the RMS square-sum partials.
+            tile_n = 2 if num_tokens < 8 else 3
+            mhc_fused_post_pre_fma_tilelang(
+                comb_3d,
+                residual_flat,
+                post_2d,
+                x_flat,
+                fn_3d,
+                gemm_out_mul,
+                gemm_out_sqrsum,
+                residual_cur,
+                hc_mult,
+                hidden_size,
+                hc_mult3,
+                tile_mix_outputs=tile_n,
+                split_k=n_splits,
+            )
     else:
-        # Large-batch path: keep the existing high-throughput TileLang hc_post +
-        # DeepGEMM pre-norm GEMM decomposition instead of replacing tensor cores.
-        mhc_post_tilelang(
-            comb_res_mix.view(num_tokens, hc_mult, hc_mult),
-            residual_flat,
-            post_layer_mix.view(num_tokens, hc_mult),
-            x_flat,
-            residual_cur,
-            hc_mult,
-            hidden_size,
-        )
+        if use_cuda_fused and residual_cur.data_ptr() % 16 == 0:
+            from sglang.kernels.ops.layernorm.mhc_cuda import mhc_post_cuda
+
+            mhc_post_cuda(x_flat, residual_flat, post_2d, comb_3d, out=residual_cur)
+        else:
+            # Large-batch path: keep the existing high-throughput TileLang hc_post +
+            # DeepGEMM pre-norm GEMM decomposition instead of replacing tensor cores.
+            mhc_post_tilelang(
+                comb_3d,
+                residual_flat,
+                post_2d,
+                x_flat,
+                residual_cur,
+                hc_mult,
+                hidden_size,
+            )
 
         if _use_deep_gemm_hc_prenorm():
             import deep_gemm
@@ -1784,6 +1990,7 @@ def mhc_fused_post_pre(
             device=residual.device,
         )
 
+    norm_weight_bf = None
     if norm_weight is not None:
         # Final mhc_pre stage: convert GEMM partials into post/comb/layer_input
         # and fuse the following RMSNorm when the model passed a norm weight.
@@ -1796,6 +2003,46 @@ def mhc_fused_post_pre(
         )
         if not norm_weight_bf.is_contiguous():
             norm_weight_bf = norm_weight_bf.contiguous()
+
+    aligned_big_fuse = (
+        (residual_cur, layer_input_cur, norm_weight_bf)
+        if norm_weight_bf is not None
+        else (residual_cur, layer_input_cur)
+    )
+    if (
+        _use_cuda_mhc(
+            hc_mult,
+            hidden_size,
+            residual_cur.dtype,
+            *aligned_big_fuse,
+            for_big_fuse=True,
+        )
+        and hc_scale.is_contiguous()
+        and hc_base.is_contiguous()
+        and gemm_out_mul.is_contiguous()
+        and gemm_out_sqrsum.is_contiguous()
+    ):
+        from sglang.kernels.ops.layernorm.mhc_cuda import mhc_pre_big_fuse_cuda
+
+        mhc_pre_big_fuse_cuda(
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            hc_scale,
+            hc_base,
+            residual_cur,
+            post_mix_cur,
+            comb_mix_cur,
+            layer_input_cur,
+            rms_eps=rms_eps,
+            hc_pre_eps=hc_pre_eps,
+            hc_sinkhorn_eps=hc_sinkhorn_eps,
+            hc_post_mult_value=hc_post_mult_value,
+            sinkhorn_repeat=sinkhorn_repeat,
+            norm_weight=norm_weight_bf,
+            norm_eps=0.0 if norm_eps is None else norm_eps,
+            eps_outside_sqrt=False,
+        )
+    elif norm_weight_bf is not None:
         mhc_pre_big_fuse_with_norm_tilelang(
             gemm_out_mul,
             gemm_out_sqrsum,
