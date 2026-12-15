@@ -75,6 +75,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
+    can_use_fused_kda_verify_fp8_quant,
     cutlass_fp8_supported,
     use_triton_w8a8_fp8_kernel,
 )
@@ -976,31 +977,69 @@ class Glm5NextLinearAttention(nn.Module):
             forget_gate = forget_gate.unsqueeze(0)
         beta = beta.unsqueeze(0)
 
-        # Offer the output-norm gate to the fused decode kernel (the same
-        # attempt-and-verify handoff as Kimi-K3); an unconsumed stash means the
-        # backend ran the unfused chain and o_norm is applied here.
+        # Offer the output-norm gate (and optional FP8 quant layout on SM90
+        # target_verify) via attempt-and-verify handoff; an unconsumed stash
+        # means the backend ran the unfused chain and o_norm is applied here.
+        is_target_verify = forward_batch.forward_mode.is_target_verify()
+        sm90_verify_onorm = (
+            is_target_verify
+            and self.o_norm.activation == "sigmoid"
+            and getattr(
+                forward_batch.attn_backend,
+                "supports_sm90_verify_onorm_handoff",
+                False,
+            )
+        )
         fused_onorm = (
             forward_batch.forward_mode.is_decode()
             and mixed_qkv.shape[0] < self._kda_fused_decode_max_tokens
-        )
+        ) or sm90_verify_onorm
         if fused_onorm:
             self.attn._k3_onorm_gate = g_proj_states
             self.attn._k3_onorm_consumed = False
+            if sm90_verify_onorm:
+                # Pass `.data` (plain Tensor) to avoid nn.Module._parameters churn.
+                self.attn._kda_verify_onorm_weight = self.o_norm.weight.data
+                self.attn._kda_verify_onorm_eps = float(self.o_norm.eps)
+                self.attn._kda_verify_fp8_scale_layout = (
+                    can_use_fused_kda_verify_fp8_quant(
+                        self.o_proj,
+                        m=mixed_qkv.shape[0],
+                        k=self.local_num_heads * self.head_v_dim,
+                        input_dtype=mixed_qkv.dtype,
+                    )
+                )
+                self.attn._kda_verify_fp8_consumed = False
 
-        core_attn_out = self.attn(
-            forward_batch,
-            mixed_qkv=mixed_qkv,
-            a=forget_gate,
-            b=beta,
-        )
+        try:
+            core_attn_out = self.attn(
+                forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=forget_gate,
+                b=beta,
+            )
+        finally:
+            if fused_onorm:
+                fused_onorm = getattr(self.attn, "_k3_onorm_consumed", False)
+                fp8_consumed = (
+                    getattr(self.attn, "_kda_verify_fp8_consumed", False)
+                    if sm90_verify_onorm
+                    else False
+                )
+                self.attn._k3_onorm_gate = None
+                if sm90_verify_onorm:
+                    self.attn._kda_verify_onorm_weight = None
+                    self.attn._kda_verify_onorm_eps = None
+                    self.attn._kda_verify_fp8_scale_layout = None
+                    self.attn._kda_verify_fp8_consumed = False
+            else:
+                fp8_consumed = False
 
-        if fused_onorm:
-            self.attn._k3_onorm_gate = None
-            fused_onorm = self.attn._k3_onorm_consumed
-        if not fused_onorm:
-            norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
-            core_attn_out = self.o_norm(core_attn_out, norm_gate)
-        core_attn_out = core_attn_out.squeeze(0).flatten(-2)
+        if not fp8_consumed:
+            if not fused_onorm:
+                norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
+                core_attn_out = self.o_norm(core_attn_out, norm_gate)
+            core_attn_out = core_attn_out.squeeze(0).flatten(-2)
 
         return cp_sequence_to_interleave_order(
             self.o_proj(core_attn_out)[0], forward_batch, gathered_rows

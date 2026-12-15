@@ -2880,28 +2880,45 @@ class KimiK3DeltaAttention(nn.Module):
         # into the recurrence kernel. If the backend leaves the stash
         # unconsumed (env off or shape not covered), apply o_norm here as
         # before.
-        fused_onorm = (self._kda_fused_decode_ready or defer_f_b) and (
-            forward_batch.forward_mode.is_decode()
-            or forward_batch.forward_mode.is_target_verify()
+        is_target_verify = forward_batch.forward_mode.is_target_verify()
+        sm90_verify_onorm = (
+            is_target_verify
+            and self.o_norm.activation == "sigmoid"
+            and getattr(
+                forward_batch.attn_backend,
+                "supports_sm90_verify_onorm_handoff",
+                False,
+            )
         )
+        fused_onorm = (
+            (self._kda_fused_decode_ready or defer_f_b)
+            and (forward_batch.forward_mode.is_decode() or is_target_verify)
+        ) or sm90_verify_onorm
         if fused_onorm:
             self.attn._k3_onorm_gate = g_proj_states
             self.attn._k3_onorm_consumed = False
+            if sm90_verify_onorm:
+                self.attn._kda_verify_onorm_weight = self.o_norm.weight.data
+                self.attn._kda_verify_onorm_eps = float(self.o_norm.eps)
         if defer_f_b:
             self.attn._k3_deferred_f_b = True
 
-        core_attn_out = self.attn(
-            forward_batch,
-            mixed_qkv=mixed_qkv,
-            a=forget_gate,
-            b=beta,
-        )
-
-        if fused_onorm:
-            self.attn._k3_onorm_gate = None
-            fused_onorm = self.attn._k3_onorm_consumed
-        if defer_f_b:
-            self.attn._k3_deferred_f_b = False
+        try:
+            core_attn_out = self.attn(
+                forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=forget_gate,
+                b=beta,
+            )
+        finally:
+            if fused_onorm:
+                fused_onorm = getattr(self.attn, "_k3_onorm_consumed", False)
+                self.attn._k3_onorm_gate = None
+                if sm90_verify_onorm:
+                    self.attn._kda_verify_onorm_weight = None
+                    self.attn._kda_verify_onorm_eps = None
+            if defer_f_b:
+                self.attn._k3_deferred_f_b = False
         if not fused_onorm:
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
             core_attn_out = self.o_norm(core_attn_out, norm_gate)

@@ -404,6 +404,176 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
                 self._verify(cute, layers, batch, rounds[1])
             self.assertEqual(run_eager.call_count, 0)
 
+    def test_sm90_jit_backend_verify_commit_verify_and_onorm_handoff(self):
+        if torch.version.hip or torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("SM90 CUDA JIT chain-verify kernel targets SM90")
+        from sglang.kernels.ops.attention.fla.fused_norm_gate import rms_norm_gated
+        from sglang.srt.layers.attention.linear.kda_backend_sm90 import (
+            kda_chain_verify_sm90,
+        )
+
+        for batch_size, fp8_layout in (
+            (1, None),
+            (3, None),
+            (3, "col_major_tma"),
+            (1, "row_major"),
+        ):
+            with self.subTest(batch_size=batch_size, fp8_layout=fp8_layout):
+                layers, initial, slots, batch, rounds = self._make_case(
+                    batch_size=batch_size, heads=4, v_heads=8, lower_bound=-5.0
+                )
+                for layer in layers:
+                    layer.conv_weights = layer.conv_weights.float()
+                    layer.bias = None
+                sm90, sm90_hybrid, sm90_state = self._make_backend(
+                    initial, slots, 4, fused=False, ring=True
+                )
+                sm90._sm90_chain_verify_fn = Mock(wraps=kda_chain_verify_sm90)
+                ref, ref_hybrid, ref_state = self._make_backend(
+                    initial, slots, 4, fused=False, ring=True
+                )
+
+                gates = [
+                    torch.randn(
+                        batch_size * 4, 8 * 128, device="cuda", dtype=torch.bfloat16
+                    )
+                    * 0.5
+                    for _ in layers
+                ]
+                weights = [
+                    torch.randn(128, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+                    for _ in layers
+                ]
+
+                out_sm90 = []
+                for layer, (mixed, a, b), gate, w in zip(
+                    layers, rounds[0], gates, weights
+                ):
+                    layer._k3_onorm_gate = gate
+                    layer._k3_onorm_consumed = False
+                    layer._kda_verify_onorm_weight = w
+                    layer._kda_verify_onorm_eps = 1e-5
+                    layer._kda_verify_fp8_scale_layout = fp8_layout
+                    layer._kda_verify_fp8_consumed = False
+                    res = sm90.forward_extend(layer, batch, mixed, a, b)
+                    self.assertTrue(layer._k3_onorm_consumed)
+                    self.assertEqual(
+                        layer._kda_verify_fp8_consumed, fp8_layout is not None
+                    )
+                    layer._k3_onorm_gate = None
+                    layer._kda_verify_onorm_weight = None
+                    layer._kda_verify_fp8_scale_layout = None
+                    out_sm90.append(res)
+
+                out_ref = self._verify(ref, layers, batch, rounds[0])
+                self.assertEqual(sm90._sm90_chain_verify_fn.call_count, len(layers))
+
+                for actual, expected, gate, w in zip(out_sm90, out_ref, gates, weights):
+                    normed_ref = rms_norm_gated(
+                        expected,
+                        gate.unflatten(-1, (-1, 128)),
+                        w,
+                        bias=None,
+                        activation="sigmoid",
+                        eps=1e-5,
+                    )
+                    if fp8_layout is None:
+                        torch.testing.assert_close(
+                            actual, normed_ref, rtol=2**-6, atol=2e-3
+                        )
+                    else:
+                        out_q, out_scale = actual
+                        self.assertEqual(out_q.dtype, torch.float8_e4m3fn)
+                        self.assertEqual(out_scale.dtype, torch.float32)
+                        deq = out_q.float().view(
+                            1, batch_size * 4, 8, 128
+                        ) * out_scale.view(1, batch_size * 4, 8, 1)
+                        torch.testing.assert_close(
+                            deq, normed_ref.float(), rtol=8e-2, atol=3e-2
+                        )
+
+                # ReplaySSM commit parity across rounds
+                last_steps = torch.full_like(slots, 2)
+                for hybrid in (sm90_hybrid, ref_hybrid):
+                    hybrid.update_mamba_state_after_mtp_verify(
+                        last_correct_step_indices=last_steps,
+                        mamba_track_indices=None,
+                        mamba_steps_to_track=None,
+                        model=None,
+                    )
+                torch.testing.assert_close(
+                    sm90_state.temporal, ref_state.temporal, rtol=1e-5, atol=1e-5
+                )
+                torch.testing.assert_close(
+                    sm90_state.conv[0], ref_state.conv[0], rtol=0, atol=0
+                )
+
+                # Round 2 without onorm handoff (RAW_BF16)
+                out_sm90_r2 = self._verify(sm90, layers, batch, rounds[1])
+                out_ref_r2 = self._verify(ref, layers, batch, rounds[1])
+                for actual, expected in zip(out_sm90_r2, out_ref_r2):
+                    torch.testing.assert_close(actual, expected, **_OUTPUT_TOL)
+
+    def test_sm90_jit_backend_trimmed_padding_trims_gate_and_skips_fp8_tuple(self):
+        if torch.version.hip or torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("SM90 CUDA JIT chain-verify kernel targets SM90")
+        from sglang.kernels.ops.attention.fla.fused_norm_gate import rms_norm_gated
+        from sglang.srt.layers.attention.linear.kda_backend_sm90 import (
+            kda_chain_verify_sm90,
+        )
+
+        # Logical tokens = 1 * 4 = 4, physical MoE-padded tokens = 6.
+        layers, initial, slots, batch, rounds = self._make_case(
+            batch_size=1, heads=4, v_heads=4, lower_bound=-5.0
+        )
+        layer = layers[0]
+        layer.conv_weights = layer.conv_weights.float()
+        layer.bias = None
+        sm90, _, _ = self._make_backend(initial, slots, 4, fused=False, ring=True)
+        sm90._sm90_chain_verify_fn = Mock(wraps=kda_chain_verify_sm90)
+        ref, _, _ = self._make_backend(initial, slots, 4, fused=False, ring=True)
+
+        mixed, a, b = rounds[0][0]
+        pad = 2
+        mixed_pad = torch.cat([mixed, mixed.new_zeros((pad, mixed.shape[-1]))], dim=0)
+        a_pad = torch.cat([a, a.new_zeros((1, pad, a.shape[-1]))], dim=1)
+        b_pad = torch.cat([b, b.new_zeros((1, pad, b.shape[-1]))], dim=1)
+        gate_pad = (
+            torch.randn(4 + pad, 4 * 128, device="cuda", dtype=torch.bfloat16) * 0.5
+        )
+        w = torch.randn(128, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+
+        layer._k3_onorm_gate = gate_pad
+        layer._k3_onorm_consumed = False
+        layer._kda_verify_onorm_weight = w
+        layer._kda_verify_onorm_eps = 1e-5
+        layer._kda_verify_fp8_scale_layout = "col_major_tma"
+        layer._kda_verify_fp8_consumed = False
+        try:
+            out_sm90 = sm90.forward_extend(layer, batch, mixed_pad, a_pad, b_pad)
+        finally:
+            consumed_onorm = layer._k3_onorm_consumed
+            consumed_fp8 = layer._kda_verify_fp8_consumed
+            layer._k3_onorm_gate = None
+            layer._kda_verify_onorm_weight = None
+            layer._kda_verify_fp8_scale_layout = None
+
+        self.assertTrue(consumed_onorm)
+        self.assertFalse(consumed_fp8)
+        self.assertIsInstance(out_sm90, torch.Tensor)
+        self.assertEqual(out_sm90.shape, (1, 4 + pad, 4, 128))
+        out_ref = ref.forward_extend(layer, batch, mixed_pad, a_pad, b_pad)
+        normed_ref = rms_norm_gated(
+            out_ref[:, :4],
+            gate_pad[:4].unflatten(-1, (-1, 128)),
+            w,
+            bias=None,
+            activation="sigmoid",
+            eps=1e-5,
+        )
+        torch.testing.assert_close(out_sm90[:, :4], normed_ref, rtol=2**-6, atol=2e-3)
+        self.assertTrue(torch.all(out_sm90[:, 4:] == 0))
+
 
 if __name__ == "__main__":
     unittest.main()

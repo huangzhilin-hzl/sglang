@@ -36,16 +36,22 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl, is_hip_runtime
 from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
     kda_verify_gfx950,
     kda_verify_gfx950_supported,
 )
 
-# V-tile width of the fused verify kernel. Tuned on B200 at T=5 with
-# benchmark/kernels/bench_kda_verify_sweep.py; any power of two is
-# numerics-safe at num_warps=4 (bit-exact vs the BV=32 original).
-KDA_VERIFY_BLOCK_V = 4
+# V-tile width override of the fused verify kernel. None selects the
+# architecture-tuned default (4 on B200/SM100, tuned at T=5 with
+# benchmark/kernels/bench_kda_verify_sweep.py; 16/32 on SM90; 16 on gfx950).
+# Any power of two is numerics-safe at num_warps=4 (bit-exact vs BV=32).
+KDA_VERIFY_BLOCK_V: Optional[int] = None
+_KDA_VERIFY_BLOCK_V_DEFAULT = 4
+# SM90 (Hopper) V-tile width: fewer CTAs per head cut redundant Q/K conv work
+# on 78-SM (H20) and 132-SM (H100/H200) parts, scaling up to 32 at B*HV >= 64.
+KDA_VERIFY_BLOCK_V_SM90 = 16
 # gfx950 V-tile width for the measured GLM TP4 shapes: wider tiles share the q/k
 # convolution across more lanes
 KDA_VERIFY_BLOCK_V_HIP = 16
@@ -136,6 +142,8 @@ def fused_kda_conv_gating_verify_kernel(
     CACHE_RING: tl.constexpr = False,
     ring_indices=None,
     SEPARATE_RING_INDEX: tl.constexpr = False,
+    USE_FMA: tl.constexpr = False,
+    STORE_CACHE: tl.constexpr = "",
 ):
     # PDL: overlap prologue with the tail of the producer qkv-projection GEMM;
     # every global load (conv_state_indices, mixed_qkv, weights) happens after
@@ -277,40 +285,55 @@ def fused_kda_conv_gating_verify_kernel(
                     iw_base + q_ch * stride_iw_dim + 0 * stride_iw_win,
                     q_c0,
                     mask=mask_k,
+                    cache_modifier=STORE_CACHE,
                 )
                 tl.store(
                     iw_base + q_ch * stride_iw_dim + 1 * stride_iw_win,
                     q_c1,
                     mask=mask_k,
+                    cache_modifier=STORE_CACHE,
                 )
                 tl.store(
                     iw_base + q_ch * stride_iw_dim + 2 * stride_iw_win,
                     q_c2,
                     mask=mask_k,
+                    cache_modifier=STORE_CACHE,
                 )
                 tl.store(
                     iw_base + k_ch * stride_iw_dim + 0 * stride_iw_win,
                     k_c0,
                     mask=mask_k,
+                    cache_modifier=STORE_CACHE,
                 )
                 tl.store(
                     iw_base + k_ch * stride_iw_dim + 1 * stride_iw_win,
                     k_c1,
                     mask=mask_k,
+                    cache_modifier=STORE_CACHE,
                 )
                 tl.store(
                     iw_base + k_ch * stride_iw_dim + 2 * stride_iw_win,
                     k_c2,
                     mask=mask_k,
+                    cache_modifier=STORE_CACHE,
                 )
             tl.store(
-                iw_base + v_ch * stride_iw_dim + 0 * stride_iw_win, v_c0, mask=mask_v
+                iw_base + v_ch * stride_iw_dim + 0 * stride_iw_win,
+                v_c0,
+                mask=mask_v,
+                cache_modifier=STORE_CACHE,
             )
             tl.store(
-                iw_base + v_ch * stride_iw_dim + 1 * stride_iw_win, v_c1, mask=mask_v
+                iw_base + v_ch * stride_iw_dim + 1 * stride_iw_win,
+                v_c1,
+                mask=mask_v,
+                cache_modifier=STORE_CACHE,
             )
             tl.store(
-                iw_base + v_ch * stride_iw_dim + 2 * stride_iw_win, v_c2, mask=mask_v
+                iw_base + v_ch * stride_iw_dim + 2 * stride_iw_win,
+                v_c2,
+                mask=mask_v,
+                cache_modifier=STORE_CACHE,
             )
 
         # SiLU, then round to the activation dtype: the unfused path stores the
@@ -364,6 +387,7 @@ def fused_kda_conv_gating_verify_kernel(
                     + o_v,
                     b_v.to(replayssm_rawv.dtype.element_ty),
                     mask=mask_v,
+                    cache_modifier=STORE_CACHE,
                 )
                 if is_qk_owner:
                     tl.store(
@@ -374,6 +398,7 @@ def fused_kda_conv_gating_verify_kernel(
                         + o_k,
                         b_k.to(replayssm_rawk.dtype.element_ty),
                         mask=mask_k,
+                        cache_modifier=STORE_CACHE,
                     )
                 if i_v == 0:
                     tl.store(
@@ -384,6 +409,7 @@ def fused_kda_conv_gating_verify_kernel(
                         + o_k,
                         b_g,
                         mask=mask_k,
+                        cache_modifier=STORE_CACHE,
                     )
                     tl.store(
                         replayssm_beta
@@ -391,6 +417,7 @@ def fused_kda_conv_gating_verify_kernel(
                         + i_hv * MAX_CACHE_LEN
                         + t,
                         b_beta,
+                        cache_modifier=STORE_CACHE,
                     )
 
         if USE_QK_L2NORM_IN_KERNEL:
@@ -406,7 +433,10 @@ def fused_kda_conv_gating_verify_kernel(
         b_h *= tl.exp(b_g[:, None])
         b_v -= tl.sum(b_h * b_k[:, None], 0)
         b_v *= b_beta
-        b_h += b_k[:, None] * b_v[None, :]
+        if USE_FMA:
+            b_h = tl.fma(b_k[:, None], b_v[None, :], b_h)
+        else:
+            b_h += b_k[:, None] * b_v[None, :]
         b_o = tl.sum(b_h * b_q[:, None], 0)
         tl.store(
             o + ((bos + t) * HV + i_hv) * V + o_v,
@@ -424,7 +454,12 @@ def fused_kda_conv_gating_verify_kernel(
                     + o_v[None, :] * K
                     + o_k[:, None]
                 )
-                tl.store(cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h)
+                tl.store(
+                    cache_ptr,
+                    b_h.to(cache_ptr.dtype.element_ty),
+                    mask=mask_h,
+                    cache_modifier=STORE_CACHE,
+                )
 
     # No conv-state writeback: every V tile reads the same Q/K history, so a
     # tile in a later wave would read what i_v == 0 had overwritten.
@@ -508,7 +543,17 @@ def fused_kda_conv_gating_verify(
     # BV=128 (the norm-fusion single-tile probe) measured 2x slower -- folding
     # the gated RMSNorm into this kernel's epilogue is a dead end; it is
     # PDL-chained behind this kernel instead (see fused_norm_gate.py).
-    BV = min(triton.next_power_of_2(V), KDA_VERIFY_BLOCK_V)
+    is_sm90 = not is_hip_runtime() and current_arch().is_sm(9)
+    # Honor any explicit KDA_VERIFY_BLOCK_V override (including BV=4 in sweeps).
+    if KDA_VERIFY_BLOCK_V is not None:
+        BV = min(triton.next_power_of_2(V), KDA_VERIFY_BLOCK_V)
+    elif is_sm90:
+        # On SM90, BV=4 over-splits V and duplicates Q/K conv work across CTAs;
+        # BV=16 at low B*HV and BV=32 at B*HV >= 64 cut latency 2.5x-4x vs BV=4.
+        sm90_bv = 32 if B * HV >= 64 else KDA_VERIFY_BLOCK_V_SM90
+        BV = min(triton.next_power_of_2(V), sm90_bv)
+    else:
+        BV = min(triton.next_power_of_2(V), _KDA_VERIFY_BLOCK_V_DEFAULT)
     if (
         is_hip_runtime()
         and num_warps == 1
@@ -712,6 +757,8 @@ def fused_kda_conv_gating_verify(
         CACHE_RING=cache_ring,
         ring_indices=ring_indices if ring_indices is not None else cache_indices,
         SEPARATE_RING_INDEX=ring_indices is not None,
+        USE_FMA=is_sm90,
+        STORE_CACHE=".cs" if is_sm90 else "",
         # num_warps=1 matches the reference kernels' reduction order exactly;
         # higher values must be re-validated for bit-exactness before use.
         num_warps=num_warps,
