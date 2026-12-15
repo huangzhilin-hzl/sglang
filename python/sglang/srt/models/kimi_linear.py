@@ -17,6 +17,7 @@ from sglang.srt.distributed import (
     divide,
 )
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.attention.linear.utils import DualStreamProjectionOverlap
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_split_before_forward,
@@ -225,6 +226,7 @@ class KimiDeltaAttention(nn.Module):
         reduce_results: bool = True,
         shard_on_attn_tp: bool = False,
         v_head_dim: Optional[int] = None,
+        alt_stream: Optional[torch.cuda.Stream] = None,
         **kwargs,
     ) -> None:
         """Kimi Delta Attention.
@@ -244,6 +246,7 @@ class KimiDeltaAttention(nn.Module):
         v_head_dim: asymmetric value head dim; defaults to the key head dim.
         """
         super().__init__()
+        self._proj_overlap = DualStreamProjectionOverlap(alt_stream)
         self.tp_size = get_parallel().tp_size
         self.attn_tp_size = get_parallel().attn_tp_size
         # Group the weights are sharded over. Defaults to the global TP group,
@@ -468,13 +471,23 @@ class KimiDeltaAttention(nn.Module):
             lower_bound=self.lower_bound,
         )
 
-    def forward_qkvbfg(self, hidden_states: torch.Tensor):
-        qkv, _ = self.qkv_proj(hidden_states)
-
+    def _forward_bfg(self, hidden_states: torch.Tensor):
         beta = self.b_proj(hidden_states)[0]
         forget_gate = self.f_b_proj(self.f_a_proj(hidden_states)[0])[0]
         g_proj_states = self.g_b_proj(self.g_a_proj(hidden_states)[0])[0]
+        return beta, forget_gate, g_proj_states
 
+    def forward_qkvbfg(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: Optional[ForwardBatch] = None,
+    ):
+        qkv, (beta, forget_gate, g_proj_states) = self._proj_overlap.run(
+            hidden_states,
+            forward_batch,
+            lambda: self.qkv_proj(hidden_states)[0],
+            lambda: self._forward_bfg(hidden_states),
+        )
         return (
             qkv,
             beta,
@@ -540,26 +553,33 @@ class KimiDeltaAttention(nn.Module):
             input_dtype=core_attn_out.dtype,
         )
 
-    def forward_qkvbfg_fused(self, hidden_states: torch.Tensor):
+    def forward_qkvbfg_fused(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: Optional[ForwardBatch] = None,
+    ):
         if self.no_kda_lora:
             # Full-rank f/g: everything comes out of one GEMM, no batched
             # second-stage matmul.
-            fused = (
-                self._fused_qkvbfg_with_beta(hidden_states)
-                if not self.fuse_no_lora_beta
-                else None
-            )
-            if fused is None:
-                fused_states, _ = self.fused_qkvbfg_proj(hidden_states)
-            else:
-                fused_states, beta = fused
-            split_states = torch.split(fused_states, self.split_sizes, dim=-1)
             if self.fuse_no_lora_beta:
-                qkv, beta, forget_gate, g_proj_states = split_states
+                fused_states, _ = self.fused_qkvbfg_proj(hidden_states)
+                qkv, beta, forget_gate, g_proj_states = torch.split(
+                    fused_states, self.split_sizes, dim=-1
+                )
             else:
-                qkv, forget_gate, g_proj_states = split_states
+                fused = self._fused_qkvbfg_with_beta(hidden_states)
                 if fused is None:
-                    beta = self.b_proj(hidden_states)[0]
+                    fused_states, beta = self._proj_overlap.run(
+                        hidden_states,
+                        forward_batch,
+                        lambda: self.fused_qkvbfg_proj(hidden_states)[0],
+                        lambda: self.b_proj(hidden_states)[0],
+                    )
+                else:
+                    fused_states, beta = fused
+                qkv, forget_gate, g_proj_states = torch.split(
+                    fused_states, self.split_sizes, dim=-1
+                )
             return (
                 qkv,
                 beta,
@@ -596,11 +616,11 @@ class KimiDeltaAttention(nn.Module):
     ) -> None:
         if self.do_fuse_qkvbfg:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
-                hidden_states
+                hidden_states, forward_batch
             )
         else:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
-                hidden_states
+                hidden_states, forward_batch
             )
 
         if (
@@ -660,6 +680,7 @@ class KimiDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
                 reduce_results=False,
+                alt_stream=self.alt_stream,
             )
         else:
             self.self_attn = KimiMLAAttention(

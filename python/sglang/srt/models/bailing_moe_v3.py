@@ -1692,6 +1692,7 @@ class BailingKDA(KimiDeltaAttention):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
         reduce_results: bool = True,
+        alt_stream: Optional[torch.cuda.Stream] = None,
         **kwargs,
     ) -> None:
         kimi_linear_config = KimiLinearConfig(
@@ -1720,6 +1721,7 @@ class BailingKDA(KimiDeltaAttention):
             # so both are opt-in on KimiDeltaAttention.
             shard_on_attn_tp=True,
             v_head_dim=config.v_head_dim,
+            alt_stream=alt_stream,
         )
 
 
@@ -1854,6 +1856,7 @@ class BailingMoELinearDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
                 reduce_results=False,
+                alt_stream=alt_stream,
             )
         elif config.attention_type == 1:  # softmax layer
             if self.use_mla:

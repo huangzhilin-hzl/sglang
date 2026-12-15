@@ -182,6 +182,120 @@ def max_verify_batch_size(pool_size: int) -> int:
     )
 
 
+KDA_ALT_STREAM_MAX_TOKENS = 192
+
+
+class DualStreamProjectionOverlap:
+    """Overlap two independent linear-attention projection branches on an alt stream.
+
+    Uses per-layer CUDA events for explicit fork/join dependencies, captures the
+    primary branch on the current stream first under CUDA Graph capture to avoid
+    replay stream expansion, joins in ``finally`` for exception safety, and calls
+    ``record_stream`` in eager mode (skipping capture so graph-pool activations
+    can recycle between layers).
+    """
+
+    def __init__(
+        self,
+        alt_stream: Optional[torch.cuda.Stream],
+        max_tokens: int = KDA_ALT_STREAM_MAX_TOKENS,
+    ) -> None:
+        from sglang.srt.utils import is_cuda
+
+        self.alt_stream = (
+            alt_stream if (alt_stream is not None and is_cuda()) else None
+        )
+        self.max_tokens = max_tokens
+        self._start_event = None
+        self._done_event = None
+        if self.alt_stream is not None:
+            import torch
+
+            self._start_event = torch.cuda.Event(enable_timing=False)
+            self._done_event = torch.cuda.Event(enable_timing=False)
+
+    def can_overlap(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch,
+    ) -> bool:
+        import torch
+
+        # Reject compiled execution and non-decode/verify modes before inspecting
+        # the dynamic token count so Dynamo does not specialize on max_tokens.
+        if (
+            self.alt_stream is None
+            or torch.compiler.is_compiling()
+            or forward_batch is None
+            or not (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            or not hidden_states.is_cuda
+            or hidden_states.ndim != 2
+            or not (0 < hidden_states.shape[0] <= self.max_tokens)
+            or self.alt_stream.device != hidden_states.device
+        ):
+            return False
+        return torch.cuda.current_stream(hidden_states.device) != self.alt_stream
+
+    def run(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch,
+        primary_fn,
+        side_fn,
+    ):
+        if not self.can_overlap(hidden_states, forward_batch):
+            return primary_fn(), side_fn()
+
+        import torch
+
+        alt = self.alt_stream
+        cur = torch.cuda.current_stream(hidden_states.device)
+        capturing = torch.cuda.is_current_stream_capturing()
+
+        self._start_event.record(cur)
+        if not capturing:
+            hidden_states.record_stream(alt)
+
+        alt_forked = False
+        done = False
+        primary_result = None
+        side_result = None
+        try:
+            if capturing:
+                primary_result = primary_fn()
+                alt_forked = True
+                with torch.cuda.stream(alt):
+                    alt.wait_event(self._start_event)
+                    side_result = side_fn()
+                    self._done_event.record(alt)
+                    done = True
+            else:
+                alt_forked = True
+                with torch.cuda.stream(alt):
+                    alt.wait_event(self._start_event)
+                    side_result = side_fn()
+                    self._done_event.record(alt)
+                    done = True
+                primary_result = primary_fn()
+        finally:
+            if alt_forked:
+                if not done:
+                    self._done_event.record(alt)
+                cur.wait_event(self._done_event)
+
+        if not capturing:
+            if isinstance(side_result, torch.Tensor):
+                side_result.record_stream(cur)
+            elif isinstance(side_result, tuple):
+                for item in side_result:
+                    if isinstance(item, torch.Tensor):
+                        item.record_stream(cur)
+        return primary_result, side_result
+
+
 def build_verify_intermediate_state_indices(pool_size: int, device):
     """Per-request row index into the speculative intermediate scratch
     (`intermediate_ssm` / `intermediate_conv_window`) for the MTP /
