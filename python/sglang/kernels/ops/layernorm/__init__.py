@@ -6,6 +6,7 @@ from sglang.kernels.spec import (
     CUDA_SM10X,
     CUDA_SM12X,
     CUDA_SM90_ONLY,
+    CUDA_SM90_PLUS,
     CUDA_SM100_PLUS,
     HIP_ONLY,
     CapabilityRequirement,
@@ -78,6 +79,20 @@ _register_op(
     KernelBackend.JIT,
     capabilities=CUDA_SM100_PLUS,
 )
+
+for _fn in (
+    "mhc_post_cuda",
+    "mhc_pre_big_fuse_cuda",
+    "mhc_fused_post_pre_fma_cuda",
+    "mhc_pre_gemm_sqrsum_cuda",
+):
+    _register_op(
+        f"layernorm.{_fn}",
+        KernelBackend.JIT,
+        module="mhc_cuda",
+        capabilities=CUDA_SM90_PLUS,
+    )
+del _fn
 
 # Muse Spark and Beam fused norms. The per-layer ops are inventoried through
 # their class methods; the NVFP4 quant op through its module-level instance.

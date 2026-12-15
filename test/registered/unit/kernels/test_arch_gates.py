@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention import (
     inkling2_rel_verify_mxfp8_sm120,
 )
 from sglang.kernels.ops.gemm import bf16_fp32, hopper_bf16_gemv
+from sglang.kernels.ops.layernorm import mhc_cuda
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -176,6 +177,35 @@ def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected
     if not expected:
         with pytest.raises(RuntimeError, match="SM120 or SM121"):
             inkling2_rel_verify_mxfp8_sm120._require_sm12x()
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [
+        ("sm90", True),
+        ("sm100", False),
+        ("sm120", False),
+        ("sm130", False),
+        ("gfx950", False),
+        ("cpu", False),
+    ],
+)
+def test_mhc_cuda_auto_dispatch_is_sm90_only(fake_arch, arch, expected):
+    """Default mHC CUDA JIT dispatch is enabled on Hopper (SM90) only."""
+    fake_arch(arch)
+    assert (
+        mhc_cuda.mhc_cuda_auto_dispatch_supported(4, 4096, torch.bfloat16) is expected
+    )
+    assert (
+        mhc_cuda.mhc_cuda_auto_dispatch_supported(
+            4, 4096, torch.bfloat16, for_big_fuse=True
+        )
+        is expected
+    )
+    assert not mhc_cuda.mhc_cuda_auto_dispatch_supported(2, 4096, torch.bfloat16)
+    assert not mhc_cuda.mhc_cuda_auto_dispatch_supported(
+        4, 24576, torch.bfloat16, for_big_fuse=True
+    )
 
 
 if __name__ == "__main__":
