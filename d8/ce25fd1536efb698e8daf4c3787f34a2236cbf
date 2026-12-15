@@ -1,0 +1,31 @@
+benchmark/bench_linear_attention/bench_kda_alt_stream_overlap.py
+  s_6e8cab8e9f2bb4::t_0151cc4406e622 1-177
+python/sglang/srt/layers/attention/linear/utils.py
+  s_6e8cab8e9f2bb4::t_14c12d9cc9153e 185-298
+python/sglang/srt/models/bailing_moe_v3.py
+  s_6e8cab8e9f2bb4::t_193b71121135c7 1695,1724,1859
+python/sglang/srt/models/glm5_next.py
+  s_6e8cab8e9f2bb4::t_4f885c008c24ed 38,635,639,913,924,926-932,1053
+python/sglang/srt/models/kimi_k3.py
+  s_6e8cab8e9f2bb4::t_de2dbad97c0b52 2767-2770,2839-2874,2905
+python/sglang/srt/models/kimi_linear.py
+  s_6e8cab8e9f2bb4::t_96d1592b0ecb08 20,229,249,474,478,480-490,556-560,565-568,570,572-582,619,623,683
+test/registered/unit/models/test_kda_alt_stream_overlap.py
+  s_6e8cab8e9f2bb4::t_9f3233c4f3b896 1-409
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "d8ce25fd1536efb698e8daf4c3787f34a2236cbf",
+  "prompts": {},
+  "sessions": {
+    "s_6e8cab8e9f2bb4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e0-b1a4-7bd1-a053-be48a539e983",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
