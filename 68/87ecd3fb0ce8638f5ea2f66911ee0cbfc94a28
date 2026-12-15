@@ -1,0 +1,26 @@
+python/sglang/kernels/jit/csrc/elementwise/mhc_cuda.cuh
+  h_65d95dfcbf63bf 1-1022
+python/sglang/kernels/ops/layernorm/__init__.py
+  h_65d95dfcbf63bf 9,83-96
+python/sglang/kernels/ops/layernorm/mhc.py
+  h_65d95dfcbf63bf 249-271,867-882,1137-1173,1194-1226,1297,1310-1349,1480-1487,1495,1498,1833-1854,1856-1864,1884-1919,1921-1936,1993,2006-2045
+python/sglang/kernels/ops/layernorm/mhc_cuda.py
+  h_65d95dfcbf63bf 1-313
+test/registered/kernels/benchmark/layernorm/bench_mhc_cuda.py
+  h_65d95dfcbf63bf 1-169
+test/registered/kernels/ops/layernorm/test_mhc_cuda.py
+  h_65d95dfcbf63bf 1-572
+test/registered/unit/kernels/test_arch_gates.py
+  h_65d95dfcbf63bf 19,182-210
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "6887ecd3fb0ce8638f5ea2f66911ee0cbfc94a28",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
