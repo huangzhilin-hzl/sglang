@@ -100,6 +100,19 @@ def _select_recurrent_launch_config(
         # intermediate-state verify sets target_verify; cache_ring keeps BV=32.
         return 4, 1
     if (
+        _is_sm90
+        and not _is_hip
+        and target_verify
+        and is_kda
+        and k == 128
+        and v == 128
+        and not torch.compiler.is_compiling()
+        and 0 < n <= 64
+    ):
+        # SM90 KDA spec verify: narrower V tiles widen the grid and avoid
+        # register pressure/spills while staying bit-identical to BV=32.
+        return 8, 1
+    if (
         _is_sm103
         and is_kda
         and target_verify
@@ -276,6 +289,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     k_states_buffer=None,
     g_states_buffer=None,
     CACHE_U_TUPLES: tl.constexpr = False,
+    STREAMING_CACHE_STORE: tl.constexpr = False,
 ):
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
@@ -341,6 +355,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             for pad_token in range(eos, all):
                 p_pad = o + ((i_k * all + pad_token) * HV + i_hv) * V + o_v
                 tl.store(p_pad, 0.0, mask=mask_v)
+        if T <= 0:
+            return
 
     b_h = tl.zeros([BK, BV], dtype=tl.float32)
     if USE_INITIAL_STATE:
@@ -379,6 +395,17 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     if CACHE_INTERMEDIATE_STATES or CACHE_U_TUPLES:
         cache_idx = tl.load(intermediate_state_indices + i_n).to(tl.int64)
 
+    # Hoist loop-invariant gating parameters out of the T-step recurrence.
+    b_A_log = tl.load(p_A_log).to(tl.float32)
+    if IS_KDA:
+        b_dt_bias = tl.load(p_dt_bias, mask=mask_k, other=0).to(tl.float32)
+    else:
+        b_dt_bias = tl.load(p_dt_bias).to(tl.float32)
+    if MATCH_CUTEDSL_DECODE and IS_KDA:
+        b_exp_A = _cutedsl_exp(b_A_log)
+    else:
+        b_exp_A = tl.exp(b_A_log)
+
     step_idx = 0
     for _ in range(0, T):
         # Tree attention: load parent's cached state
@@ -406,19 +433,15 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_b = tl.load(p_b).to(tl.float32)
 
         # Compute sigmoid gating
-        # Load gating parameters
-        b_A_log = tl.load(p_A_log).to(tl.float32)
         if IS_KDA:
             b_a = tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
-            b_dt_bias = tl.load(p_dt_bias, mask=mask_k, other=0).to(tl.float32)
         else:
             b_a = tl.load(p_a).to(tl.float32)
-            b_dt_bias = tl.load(p_dt_bias).to(tl.float32)
 
         x = b_a + b_dt_bias
         if USE_LOWER_BOUND:
             # KDA safe gate: lower_bound * sigmoid(exp(A_log) * (a + dt_bias))
-            b_g = lower_bound * tl.sigmoid(tl.exp(b_A_log) * x)
+            b_g = lower_bound * tl.sigmoid(b_exp_A * x)
         else:
             if MATCH_CUTEDSL_DECODE and IS_KDA:
                 # The CuTe decode kernel forms the multiplicative gate directly
@@ -426,8 +449,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 # the instruction sequence decides on which side of a BF16
                 # state-rounding boundary the result lands.
                 b_gate_multiplier = _ex2_approx_ftz_f32(
-                    (-_cutedsl_exp(b_A_log))
-                    * _lg2_approx_ftz_f32(1.0 + _cutedsl_exp(x))
+                    (-b_exp_A) * _lg2_approx_ftz_f32(1.0 + _cutedsl_exp(x))
                 )
                 b_g = tl.log(b_gate_multiplier)
             else:
@@ -439,7 +461,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                     (1.0 / softplus_beta) * tl.log(1.0 + tl.exp(beta_x)),
                     x,
                 )
-                b_g = -tl.exp(b_A_log) * softplus_x
+                b_g = -b_exp_A * softplus_x
 
         # Compute beta = sigmoid(b)
         if MATCH_CUTEDSL_DECODE:
@@ -586,7 +608,15 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                     + o_v[None, :] * K
                     + o_k[:, None]
                 )
-                tl.store(cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h)
+                if STREAMING_CACHE_STORE:
+                    tl.store(
+                        cache_ptr,
+                        b_h.to(cache_ptr.dtype.element_ty),
+                        mask=mask_h,
+                        cache_modifier=".cs",
+                    )
+                else:
+                    tl.store(cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h)
 
         # Lossless-verify tuple cache: store the corrected value u (=b_v here) per
         # position. k (l2-normed) and g are also kept, so any accepted S_p can be
@@ -741,6 +771,9 @@ def fused_sigmoid_gating_delta_rule_update(
         if is_kda
         else intermediate_states_buffer is not None
     )
+    # The lossless tuple verify must tile exactly like the dense one it
+    # replaces, so its outputs stay bit-identical on every arch.
+    is_target_verify = target_verify or u_states_buffer is not None
     BV, num_warps = _select_recurrent_launch_config(
         N,
         H,
@@ -748,12 +781,15 @@ def fused_sigmoid_gating_delta_rule_update(
         K,
         V,
         is_kda,
-        # The lossless tuple verify must tile exactly like the dense one it
-        # replaces, so its outputs stay bit-identical on every arch.
-        target_verify=(target_verify or u_states_buffer is not None),
+        target_verify=is_target_verify,
         cache_steps=cache_steps,
     )
-    if is_kda and _is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get():
+    if (
+        is_kda
+        and _is_sm90
+        and not is_target_verify
+        and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()
+    ):
         BV = _select_bv(V, N * HV, v.device)
     BK = triton.next_power_of_2(K)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
@@ -898,6 +934,11 @@ def fused_sigmoid_gating_delta_rule_update(
         k_states_buffer=k_states_buffer,
         g_states_buffer=g_states_buffer,
         CACHE_U_TUPLES=u_states_buffer is not None,
+        STREAMING_CACHE_STORE=(
+            q.device.type == "cuda"
+            and not _is_hip
+            and retrieve_parent_token is None
+        ),
         ring_indices=ring_indices
         if ring_indices is not None
         else initial_state_indices,
