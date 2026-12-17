@@ -1,0 +1,14 @@
+python/sglang/kernels/ops/attention/linear/kda_verify_sm90_cutedsl.py
+  h_65d95dfcbf63bf 1-1601
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "3606d809fc6947ef041e3f0c999c255bf5b830e0",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
