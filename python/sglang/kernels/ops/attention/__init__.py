@@ -751,3 +751,10 @@ for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
         )
     )
 del _name
+
+_register_op(
+    "attention.kda_verify_sm90",
+    KernelBackend.JIT,
+    module="linear.kda_verify_sm90",
+    capabilities=CUDA_SM90_ONLY,
+)

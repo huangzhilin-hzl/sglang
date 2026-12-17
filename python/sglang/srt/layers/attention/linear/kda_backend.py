@@ -167,10 +167,12 @@ def _mask_kda_padding_rows(
 
 
 def _restore_kda_token_padding(
-    core_attn_out: torch.Tensor,
+    core_attn_out: Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]],
     logical_num_tokens: int,
     physical_num_tokens: int,
-) -> torch.Tensor:
+) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    if isinstance(core_attn_out, tuple):
+        return core_attn_out
     compiling = torch.compiler.is_compiling()
     if compiling:
         torch._check_is_size(logical_num_tokens)
@@ -573,6 +575,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
     # gfx950's one-kernel chain verify (kda_backend_hip), set in __init__.
     _hip_chain_verify_fn = None
+    # SM90's one-kernel CUDA JIT chain verify (kda_backend_sm90), set in __init__.
+    _sm90_chain_verify_fn = None
+    supports_sm90_verify_onorm_handoff: bool = False
 
     def _create_kernel_dispatcher(self, backends):
         return KDAKernelDispatcher(backends.decode, backends.prefill, backends.verify)
@@ -636,6 +641,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
             self._fused_chain_verify_fn = fused_kda_conv_gating_verify
             rank0_log("KDA fused chain-verify kernel enabled (topk==1 path).")
+            if is_cuda() and get_platform().is_sm90:
+                from sglang.srt.layers.attention.linear.kda_backend_sm90 import (
+                    kda_chain_verify_sm90,
+                )
+
+                self._sm90_chain_verify_fn = kda_chain_verify_sm90
+                self.supports_sm90_verify_onorm_handoff = True
+                rank0_log("KDA SM90 CUDA JIT chain-verify kernel enabled.")
         if (
             is_gfx95_supported()
             and verify_backend.is_triton()
@@ -1338,9 +1351,27 @@ class KDAAttnBackend(MambaAttnBackendBase):
             mixed_qkv, a, b = _trim_kda_token_padding(
                 mixed_qkv, a, b, logical_num_tokens
             )
-            core_attn_out = self._forward_target_verify(
-                layer, forward_batch, mixed_qkv, a, b
+            trimmed_padding = (
+                logical_num_tokens < physical_num_tokens
+                or torch.compiler.is_compiling()
             )
+            saved_gate = getattr(layer, "_k3_onorm_gate", None)
+            saved_fp8_layout = getattr(layer, "_kda_verify_fp8_scale_layout", None)
+            if trimmed_padding:
+                if saved_gate is not None:
+                    layer._k3_onorm_gate = saved_gate[:logical_num_tokens]
+                if saved_fp8_layout is not None:
+                    layer._kda_verify_fp8_scale_layout = None
+            try:
+                core_attn_out = self._forward_target_verify(
+                    layer, forward_batch, mixed_qkv, a, b
+                )
+            finally:
+                if trimmed_padding:
+                    if saved_gate is not None:
+                        layer._k3_onorm_gate = saved_gate
+                    if saved_fp8_layout is not None:
+                        layer._kda_verify_fp8_scale_layout = saved_fp8_layout
             return _restore_kda_token_padding(
                 core_attn_out, logical_num_tokens, physical_num_tokens
             )
@@ -1669,6 +1700,29 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     replayssm_on=replayssm_rawv is not None,
                 )
             )
+            if (
+                self._sm90_chain_verify_fn is not None
+                and not torch.compiler.is_compiling()
+            ):
+                core_attn_out = self._sm90_chain_verify_fn(
+                    layer,
+                    mixed_qkv=mixed_qkv,
+                    a=a,
+                    b=b,
+                    draft_token_num=draft_token_num,
+                    conv_states=conv_states,
+                    conv_state_indices=conv_state_indices,
+                    ssm_states=ssm_states,
+                    intermediate_state_cache=intermediate_state_cache,
+                    intermediate_conv_window_cache=intermediate_conv_window_cache,
+                    intermediate_state_indices=intermediate_state_indices[:batch_size],
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=retrieve_next_sibling,
+                    retrieve_parent_token=retrieve_parent_token,
+                    ring_kwargs=ring_kwargs,
+                )
+                if core_attn_out is not None:
+                    return core_attn_out
             if self._hip_chain_verify_fn is not None and not flydsl_first:
                 core_attn_out = self._hip_chain_verify_fn(
                     layer,

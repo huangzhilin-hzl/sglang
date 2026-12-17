@@ -1919,6 +1919,89 @@ def can_use_fused_kda_output_quant(
     )
 
 
+def can_use_fused_kda_verify_fp8_quant(
+    linear: LinearBase,
+    m: int,
+    k: int,
+    input_dtype: torch.dtype,
+) -> Optional[str]:
+    """Return the pre-quantized FP8 scale layout accepted by ``linear`` on SM90,
+    or ``None`` if ``linear`` cannot consume a pre-quantized block-128 FP8 pair.
+
+    Returns ``"row_major"`` for ``hopper_fp8_block_gemv`` (``m <= 8``) and
+    ``"col_major_tma"`` for SM90 DeepGEMM block-128 FP8 (TMA-aligned fp32
+    scales, avoiding a separate scale transpose kernel).
+    """
+    if (
+        not envs.SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT.get()
+        or m <= 0
+        or input_dtype != torch.bfloat16
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    if not get_platform().is_sm90:
+        return None
+    if not getattr(linear, "input_is_parallel", True):
+        return None
+    from sglang.srt.runtime_context import get_forward
+
+    if get_forward().sp_active:
+        return None
+    from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+
+    quant_method = getattr(linear, "quant_method", None)
+    if not isinstance(quant_method, Fp8LinearMethod):
+        return None
+    if not (
+        quant_method.block_quant
+        and not quant_method.use_marlin
+        and not quant_method.use_mxfp8
+        and not quant_method.block_fp8_as_mxfp8
+        and not (
+            isinstance(quant_method.quant_config, Fp8Config)
+            and quant_method.quant_config.scale_fmt == "ue8m0"
+        )
+        and quant_method.w8a8_block_fp8_linear
+        is deepgemm_w8a8_block_fp8_linear_with_fallback
+        and tuple(quant_method.weight_block_size) == (128, 128)
+        and getattr(linear, "bias", None) is None
+        and not getattr(linear, "small_m_w8a16", False)
+        and getattr(linear, "_block_fp8_bf16_weight", None) is None
+    ):
+        return None
+
+    weight = linear.weight
+    weight_scale = linear.weight_scale_inv
+    if weight.ndim != 2:
+        return None
+    n = weight.shape[0]
+    if not (
+        weight.dtype == torch.float8_e4m3fn
+        and weight.is_cuda
+        and weight.device == weight_scale.device
+        and weight.shape[1] == k
+        and weight.is_contiguous()
+        and weight_scale.dtype == torch.float32
+        and weight_scale.shape == ((n + 127) // 128, k // 128)
+        and weight_scale.is_contiguous()
+    ):
+        return None
+
+    if _fp8_block_gemv_enabled() and use_hopper_fp8_block_gemv(
+        m, n, k, quant_method.weight_block_size
+    ):
+        return "row_major"
+    if (
+        deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        and _deepgemm_block_fp8_supported(
+            weight.shape, quant_method.weight_block_size, torch.bfloat16
+        )
+    ):
+        return "col_major_tma"
+    return None
+
+
 def fp8_block_gemv_with_side(
     input_2d: torch.Tensor,
     weight: torch.Tensor,

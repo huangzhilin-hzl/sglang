@@ -36,7 +36,15 @@ _DTYPE = torch.bfloat16
 _W = 4
 # Ring length: power of two >= 2 * draft tokens (memory_pool.py invariant).
 _RING_LEN = 16
-_MODES = ("unfused", "unfused+ring", "fused", "fused+ring")
+_DEFAULT_MODES = ("unfused", "unfused+ring", "fused", "fused+ring")
+_MODES = _DEFAULT_MODES + (
+    "sm90",
+    "sm90+ring",
+    "unfused+ring+onorm",
+    "sm90+ring+onorm",
+    "unfused+ring+fp8",
+    "sm90+ring+fp8",
+)
 GRAPH_BATCH = 10
 
 
@@ -67,6 +75,8 @@ def make_inputs(B, T, H, HV, K, V, seed=0):
         "cache_indices": torch.arange(B, device=_DEVICE, dtype=torch.int32),
         "inter_indices": torch.arange(B, device=_DEVICE, dtype=torch.int32),
         "cu": torch.arange(0, B + 1, device=_DEVICE, dtype=torch.int32) * T,
+        "norm_gate": rnd(seq_len, HV, V) * 0.5,
+        "o_norm_w": rnd(V) * 0.5 + 1.0,
     }
 
 
@@ -83,8 +93,56 @@ def _ring_kwargs(inp, on):
 def make_runner(mode, inp, B, T, H, HV, K, V, lower_bound=None):
     dim = 2 * H * K + HV * V
     seq_len = B * T
-    ring = mode.endswith("+ring")
+    ring = "+ring" in mode
     scale = K**-0.5
+
+    if mode.startswith("sm90"):
+        from sglang.kernels.ops.attention.linear.kda_verify_sm90 import (
+            KdaVerifyOutputMode,
+            kda_verify_sm90,
+        )
+
+        if mode.endswith("+fp8"):
+            out_mode = KdaVerifyOutputMode.GATED_RMSNORM_FP8
+        elif mode.endswith("+onorm"):
+            out_mode = KdaVerifyOutputMode.GATED_RMSNORM_BF16
+        else:
+            out_mode = KdaVerifyOutputMode.RAW_BF16
+        use_norm = out_mode != KdaVerifyOutputMode.RAW_BF16
+        tma_scale = out_mode == KdaVerifyOutputMode.GATED_RMSNORM_FP8
+
+        def fn():
+            kda_verify_sm90(
+                mixed_qkv=inp["mixed"],
+                conv_weight=inp["w"],
+                conv_bias=inp["bias"],
+                conv_state=inp["conv_pool"].transpose(-1, -2),
+                conv_state_indices=inp["cache_indices"],
+                intermediate_conv_window=inp["win_pool"].transpose(-1, -2),
+                intermediate_state_indices=inp["inter_indices"],
+                a=inp["a"],
+                b=inp["b"],
+                A_log=inp["A_log"],
+                dt_bias=inp["dt_bias"],
+                ssm_states=inp["ssm"],
+                cache_indices=inp["cache_indices"],
+                intermediate_states_buffer=None if ring else inp["inter_ssm"],
+                scale=scale,
+                T=T,
+                num_q_heads=H,
+                num_v_heads=HV,
+                head_k_dim=K,
+                head_v_dim=V,
+                lower_bound=lower_bound,
+                **_ring_kwargs(inp, ring),
+                norm_gate=inp["norm_gate"] if use_norm else None,
+                o_norm_weight=inp["o_norm_w"] if use_norm else None,
+                o_norm_eps=1e-5,
+                output_mode=out_mode,
+                scale_column_major_tma_aligned=tma_scale,
+            )
+
+        return fn
 
     if mode.startswith("fused"):
 
@@ -116,7 +174,7 @@ def make_runner(mode, inp, B, T, H, HV, K, V, lower_bound=None):
 
         return fn
 
-    def fn():
+    def fn_unfused_core():
         x3 = inp["mixed"].reshape(B, T, dim).transpose(1, 2)
         out3 = causal_conv1d_update(
             x3,
@@ -130,7 +188,7 @@ def make_runner(mode, inp, B, T, H, HV, K, V, lower_bound=None):
         )
         mixed_out = out3.transpose(1, 2).reshape(seq_len, dim)
         q, k, v = mixed_out.split([H * K, H * K, HV * V], dim=-1)
-        fused_sigmoid_gating_delta_rule_update(
+        return fused_sigmoid_gating_delta_rule_update(
             A_log=inp["A_log"],
             a=inp["a"],
             dt_bias=inp["dt_bias"],
@@ -154,7 +212,37 @@ def make_runner(mode, inp, B, T, H, HV, K, V, lower_bound=None):
             **_ring_kwargs(inp, ring),
         )
 
-    return fn
+    if mode.endswith("+onorm") or mode.endswith("+fp8"):
+        from sglang.kernels.ops.attention.fla.fused_norm_gate import rms_norm_gated
+
+        if mode.endswith("+fp8"):
+            from sglang.kernels.ops.quantization.fp8_kernel import (
+                sglang_per_token_group_quant_fp8,
+            )
+
+            def fn():
+                o = fn_unfused_core()
+                o = rms_norm_gated(
+                    o, inp["norm_gate"], inp["o_norm_w"], None, "sigmoid", eps=1e-5
+                )
+                sglang_per_token_group_quant_fp8(
+                    o.squeeze(0).flatten(-2),
+                    128,
+                    column_major_scales=True,
+                    scale_tma_aligned=True,
+                )
+
+            return fn
+
+        def fn():
+            o = fn_unfused_core()
+            rms_norm_gated(
+                o, inp["norm_gate"], inp["o_norm_w"], None, "sigmoid", eps=1e-5
+            )
+
+        return fn
+
+    return fn_unfused_core
 
 
 def bench_graph(fn, iters=200):
@@ -180,23 +268,45 @@ def bench_graph(fn, iters=200):
     return start.elapsed_time(end) * 1e3 / (iters * GRAPH_BATCH)
 
 
-def check_ring_bitwise(B, T, H, HV, K, V, lower_bound=None):
-    """One-shot guard: fused+ring must fill the same ring bytes as unfused+ring."""
-    ref, fus = (make_inputs(B, T, H, HV, K, V, seed=7) for _ in range(2))
+def check_ring_bitwise(B, T, H, HV, K, V, lower_bound=None, modes=()):
+    """One-shot guard: selected fused/SM90 ring modes must match unfused+ring."""
+    has_triton = any(m.startswith("fused") for m in modes) or not modes
+    has_sm90 = any(m.startswith("sm90") for m in modes)
+    ref = make_inputs(B, T, H, HV, K, V, seed=7)
     make_runner("unfused+ring", ref, B, T, H, HV, K, V, lower_bound)()
-    make_runner("fused+ring", fus, B, T, H, HV, K, V, lower_bound)()
-    torch.cuda.synchronize()
-    for name in ("rawv", "rawk", "g", "beta"):
-        assert torch.equal(ref[name], fus[name]), f"ring mismatch: {name}"
+    if has_triton and T >= 3:
+        fus = make_inputs(B, T, H, HV, K, V, seed=7)
+        make_runner("fused+ring", fus, B, T, H, HV, K, V, lower_bound)()
+        torch.cuda.synchronize()
+        for name in ("rawv", "rawk", "g", "beta"):
+            assert torch.equal(ref[name], fus[name]), f"triton ring mismatch: {name}"
+    if has_sm90:
+        sm90 = make_inputs(B, T, H, HV, K, V, seed=7)
+        make_runner("sm90+ring", sm90, B, T, H, HV, K, V, lower_bound)()
+        torch.cuda.synchronize()
+        for name in ("rawv", "rawk"):
+            torch.testing.assert_close(
+                sm90[name], ref[name], atol=1e-2, rtol=1e-2, msg=f"sm90 {name}"
+            )
+        for name in ("g", "beta"):
+            torch.testing.assert_close(
+                sm90[name], ref[name], atol=1e-4, rtol=1e-4, msg=f"sm90 {name}"
+            )
 
 
 def run_modes(args, label_extra=""):
+    bv_label = (
+        "auto"
+        if fused_mod.KDA_VERIFY_BLOCK_V is None
+        else str(fused_mod.KDA_VERIFY_BLOCK_V)
+    )
     print(
         f"H={args.heads} HV={args.hv_heads} K={args.head_k_dim} V={args.head_v_dim} "
         f"T={args.draft_tokens} gate={'safe' if args.lower_bound is not None else 'std'} "
-        f"BV={fused_mod.KDA_VERIFY_BLOCK_V}{label_extra}"
+        f"BV={bv_label}{label_extra}"
     )
-    header = f"{'B':>4}  " + "".join(f"{m:>14}" for m in args.modes)
+    widths = [max(14, len(m) + 2) for m in args.modes]
+    header = f"{'B':>4}  " + "".join(f"{m:>{w}}" for m, w in zip(args.modes, widths))
     print(header)
     for B in args.batch_sizes:
         times = []
@@ -221,7 +331,9 @@ def run_modes(args, label_extra=""):
                 args.lower_bound,
             )
             times.append(bench_graph(fn, iters=args.iters))
-        row = f"{B:>4}  " + "".join(f"{t:>11.2f} us" for t in times)
+        row = f"{B:>4}  " + "".join(
+            f"{t:>{w - 3}.2f} us" for t, w in zip(times, widths)
+        )
         print(row)
     print()
 
@@ -238,7 +350,9 @@ def main():
     parser.add_argument(
         "--batch-sizes", type=int, nargs="+", default=[1, 2, 4, 8, 16, 32, 64]
     )
-    parser.add_argument("--modes", nargs="+", default=list(_MODES), choices=_MODES)
+    parser.add_argument(
+        "--modes", nargs="+", default=list(_DEFAULT_MODES), choices=_MODES
+    )
     parser.add_argument("--iters", type=int, default=200)
     parser.add_argument(
         "--sweep-bv",
@@ -262,8 +376,9 @@ def main():
             args.head_k_dim,
             args.head_v_dim,
             args.lower_bound,
+            modes=args.modes,
         )
-        print("ring bitwise check: OK\n")
+        print("ring check: OK\n")
 
     run_modes(args)
 

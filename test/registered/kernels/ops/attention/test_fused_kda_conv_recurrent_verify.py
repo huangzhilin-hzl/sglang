@@ -634,5 +634,397 @@ def test_gfx950_srt_verify_matches_triton_chain_verify():
     )
 
 
+def _is_sm90_cuda():
+    return (
+        torch.cuda.is_available()
+        and not torch.version.hip
+        and torch.cuda.get_device_capability() == (9, 0)
+    )
+
+
+_SM90_CASES = [
+    # (B, T, H, HV, has_bias, lower_bound, neg_slot, weight_dtype, seed)
+    (1, 4, 4, 4, False, None, False, torch.bfloat16, 101),
+    (1, 4, 4, 4, True, None, False, torch.bfloat16, 102),
+    (2, 6, 8, 8, False, -5.0, True, torch.float32, 103),
+    (3, 6, 16, 16, False, -5.0, False, torch.float32, 104),
+    (4, 6, 4, 8, True, -5.0, True, torch.float32, 105),
+    (2, 8, 12, 12, False, -5.0, True, torch.float32, 106),
+    (2, 3, 4, 4, True, 1.5, False, torch.bfloat16, 107),
+]
+
+
+def _ref_gated_rmsnorm_and_fp8(o_bf16, norm_gate, weight, eps):
+    from sglang.kernels.ops.attention.fla.fused_norm_gate import rms_norm_gated
+
+    normed = rms_norm_gated(
+        o_bf16,
+        norm_gate,
+        weight,
+        bias=None,
+        activation="sigmoid",
+        eps=eps,
+    )
+    # Reference per-head (block-128) FP8 quantization matching fused_kda_output_quant.
+    y = normed.squeeze(0).float()
+    absmax = torch.clamp(y.abs().amax(dim=-1), min=1e-10)
+    scale = absmax * (1.0 / 448.0)
+    q = torch.clamp(y * (448.0 / absmax.unsqueeze(-1)), -448.0, 448.0).to(
+        torch.float8_e4m3fn
+    )
+    return normed, q.flatten(-2), scale
+
+
+@pytest.mark.skipif(not _is_sm90_cuda(), reason="SM90 CUDA JIT kernel")
+@pytest.mark.parametrize("case", _SM90_CASES)
+@pytest.mark.parametrize("use_ring", [False, True])
+@pytest.mark.parametrize("num_warps", [8, 16])
+def test_sm90_jit_verify_matches_unfused(case, use_ring, num_warps):
+    from sglang.kernels.ops.attention.linear.kda_verify_sm90 import (
+        KdaVerifyOutputMode,
+        kda_verify_sm90,
+        supports_kda_verify_sm90,
+    )
+
+    B, T, H, HV, has_bias, lower_bound, neg_slot, weight_dtype, seed = case
+    K = V = 128
+    inp = _make_inputs(B, T, H, HV, K, V, 4, has_bias, neg_slot, seed, weight_dtype)
+    if use_ring:
+        template = _make_ring_buffers(H, HV, K, V, slots=max(8, B + 2))
+        rings_ref = {name: buf.clone() for name, buf in template.items()}
+        rings_sm90 = {name: buf.clone() for name, buf in template.items()}
+    else:
+        rings_ref = rings_sm90 = None
+
+    o_ref, _, win_ref, ic_ref = _run_reference(
+        inp, B, T, H, HV, K, V, lower_bound, rings=rings_ref
+    )
+
+    conv = inp["conv_pool"].clone()
+    ssm = inp["ssm"].clone()
+    win = inp["win_pool"].clone()
+    ic = inp["inter_ssm"].clone() if not use_ring else None
+    kwargs = dict(
+        mixed_qkv=inp["mixed"],
+        conv_weight=inp["w"],
+        conv_bias=inp["bias"],
+        conv_state=conv.transpose(-1, -2),
+        conv_state_indices=inp["cache_indices"],
+        intermediate_conv_window=win.transpose(-1, -2),
+        intermediate_state_indices=inp["inter_indices"],
+        a=inp["a"],
+        b=inp["b"],
+        A_log=inp["A_log"],
+        dt_bias=inp["dt_bias"],
+        ssm_states=ssm,
+        cache_indices=inp["cache_indices"],
+        intermediate_states_buffer=ic,
+        T=T,
+        num_q_heads=H,
+        num_v_heads=HV,
+        head_k_dim=K,
+        head_v_dim=V,
+        use_qk_l2norm_in_kernel=True,
+        cache_ring=use_ring,
+        replayssm_rawv=rings_sm90["rawv"] if use_ring else None,
+        replayssm_rawk=rings_sm90["rawk"] if use_ring else None,
+        replayssm_g=rings_sm90["g"] if use_ring else None,
+        replayssm_beta=rings_sm90["beta"] if use_ring else None,
+        output_mode=KdaVerifyOutputMode.RAW_BF16,
+    )
+    assert supports_kda_verify_sm90(**kwargs)
+    o_sm90 = kda_verify_sm90(
+        scale=K**-0.5, lower_bound=lower_bound, num_warps=num_warps, **kwargs
+    )
+
+    valid_rows = [i for i, slot in enumerate(inp["idx_vals"]) if slot >= 0]
+    torch.testing.assert_close(
+        o_sm90.reshape(B, T, HV, V)[valid_rows],
+        o_ref.reshape(B, T, HV, V)[valid_rows],
+        rtol=2**-7,
+        atol=1e-7,
+    )
+    assert torch.equal(inp["conv_pool"], conv)
+    assert torch.equal(inp["ssm"], ssm)
+    assert torch.equal(win_ref[valid_rows], win[valid_rows])
+    if use_ring:
+        for name in ("rawv", "rawk", "beta"):
+            assert torch.equal(rings_ref[name], rings_sm90[name]), name
+        torch.testing.assert_close(
+            rings_sm90["g"], rings_ref["g"], rtol=1e-5, atol=1e-6
+        )
+    else:
+        torch.testing.assert_close(
+            ic[valid_rows], ic_ref[valid_rows], atol=4e-3, rtol=0
+        )
+
+
+@pytest.mark.skipif(not _is_sm90_cuda(), reason="SM90 CUDA JIT kernel")
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("tma_col_major", [False, True])
+@pytest.mark.parametrize("use_ring", [False, True])
+def test_sm90_jit_verify_fused_onorm_and_fp8_quant(
+    weight_dtype, tma_col_major, use_ring
+):
+    from sglang.kernels.ops.attention.linear.kda_verify_sm90 import (
+        KdaVerifyOutputMode,
+        kda_verify_sm90,
+        supports_kda_verify_sm90,
+    )
+
+    B, T, H, HV, K, V = 3, 6, 16, 16, 128, 128
+    inp = _make_inputs(B, T, H, HV, K, V, 4, False, True, 202, torch.float32)
+    norm_gate = torch.randn(B * T, HV, V, device=_DEVICE, dtype=torch.bfloat16) * 0.5
+    o_norm_w = torch.randn(V, device=_DEVICE, dtype=weight_dtype) * 0.5 + 1.0
+    eps = 1e-5
+
+    template = _make_ring_buffers(H, HV, K, V, slots=max(8, B + 2))
+    rings_ref = (
+        {name: buf.clone() for name, buf in template.items()} if use_ring else None
+    )
+    o_ref, _, _, _ = _run_reference(inp, B, T, H, HV, K, V, -5.0, rings=rings_ref)
+    normed_ref, q_ref, scale_ref = _ref_gated_rmsnorm_and_fp8(
+        o_ref, norm_gate, o_norm_w, eps
+    )
+
+    valid_tok = (inp["cache_indices"] >= 0).repeat_interleave(T)
+    padded_tok = ~valid_tok
+
+    # 1. Fused GATED_RMSNORM_BF16
+    rings_bf16 = (
+        {name: buf.clone() for name, buf in template.items()} if use_ring else None
+    )
+    conv1 = inp["conv_pool"].clone()
+    win1 = inp["win_pool"].clone()
+    ic1 = inp["inter_ssm"].clone() if not use_ring else None
+    common = dict(
+        mixed_qkv=inp["mixed"],
+        conv_weight=inp["w"],
+        conv_bias=None,
+        conv_state=conv1.transpose(-1, -2),
+        conv_state_indices=inp["cache_indices"],
+        intermediate_conv_window=win1.transpose(-1, -2),
+        intermediate_state_indices=inp["inter_indices"],
+        a=inp["a"],
+        b=inp["b"],
+        A_log=inp["A_log"],
+        dt_bias=inp["dt_bias"],
+        ssm_states=inp["ssm"].clone(),
+        cache_indices=inp["cache_indices"],
+        intermediate_states_buffer=ic1,
+        T=T,
+        num_q_heads=H,
+        num_v_heads=HV,
+        head_k_dim=K,
+        head_v_dim=V,
+        use_qk_l2norm_in_kernel=True,
+        cache_ring=use_ring,
+        replayssm_rawv=rings_bf16["rawv"] if use_ring else None,
+        replayssm_rawk=rings_bf16["rawk"] if use_ring else None,
+        replayssm_g=rings_bf16["g"] if use_ring else None,
+        replayssm_beta=rings_bf16["beta"] if use_ring else None,
+        norm_gate=norm_gate,
+        o_norm_weight=o_norm_w,
+    )
+    assert supports_kda_verify_sm90(
+        output_mode=KdaVerifyOutputMode.GATED_RMSNORM_BF16, **common
+    )
+    o_bf16 = kda_verify_sm90(
+        scale=K**-0.5,
+        lower_bound=-5.0,
+        o_norm_eps=eps,
+        output_mode=KdaVerifyOutputMode.GATED_RMSNORM_BF16,
+        **common,
+    )
+    torch.testing.assert_close(
+        o_bf16[0][valid_tok], normed_ref[0][valid_tok], rtol=2**-6, atol=2e-3
+    )
+    assert torch.all(o_bf16[0][padded_tok] == 0)
+
+    # 2. Fused GATED_RMSNORM_FP8 (row-major or column-major TMA-aligned scales)
+    rings_fp8 = (
+        {name: buf.clone() for name, buf in template.items()} if use_ring else None
+    )
+    common_fp8 = dict(
+        common,
+        conv_state=inp["conv_pool"].clone().transpose(-1, -2),
+        intermediate_conv_window=inp["win_pool"].clone().transpose(-1, -2),
+        intermediate_states_buffer=inp["inter_ssm"].clone() if not use_ring else None,
+        replayssm_rawv=rings_fp8["rawv"] if use_ring else None,
+        replayssm_rawk=rings_fp8["rawk"] if use_ring else None,
+        replayssm_g=rings_fp8["g"] if use_ring else None,
+        replayssm_beta=rings_fp8["beta"] if use_ring else None,
+    )
+    assert supports_kda_verify_sm90(
+        output_mode=KdaVerifyOutputMode.GATED_RMSNORM_FP8, **common_fp8
+    )
+    out_q, out_scale = kda_verify_sm90(
+        scale=K**-0.5,
+        lower_bound=-5.0,
+        o_norm_eps=eps,
+        output_mode=KdaVerifyOutputMode.GATED_RMSNORM_FP8,
+        scale_column_major_tma_aligned=tma_col_major,
+        **common_fp8,
+    )
+    assert out_q.shape == (B * T, HV * V) and out_q.dtype == torch.float8_e4m3fn
+    assert out_scale.shape == (B * T, HV) and out_scale.dtype == torch.float32
+    if tma_col_major:
+        assert out_scale.stride(0) == 1
+        assert out_scale.stride(1) == (B * T + 3) // 4 * 4
+    else:
+        assert out_scale.is_contiguous()
+    deq_actual = out_q[valid_tok].float().view(-1, HV, V) * out_scale[
+        valid_tok
+    ].unsqueeze(-1)
+    deq_ref = q_ref[valid_tok].float().view(-1, HV, V) * scale_ref[valid_tok].unsqueeze(
+        -1
+    )
+    torch.testing.assert_close(deq_actual, deq_ref, rtol=2e-2, atol=2e-2)
+    assert torch.all(out_q[padded_tok].view(torch.uint8) == 0)
+    assert torch.isfinite(out_scale[padded_tok]).all()
+
+
+@pytest.mark.skipif(not _is_sm90_cuda(), reason="SM90 CUDA JIT kernel")
+def test_sm90_jit_verify_cuda_graph_capture_and_replay():
+    from sglang.kernels.ops.attention.linear.kda_verify_sm90 import (
+        KdaVerifyOutputMode,
+        kda_verify_sm90,
+        supports_kda_verify_sm90,
+    )
+
+    B, T, H, HV, K, V = 3, 6, 16, 16, 128, 128
+    inp = _make_inputs(B, T, H, HV, K, V, 4, False, False, 303, torch.float32)
+    norm_gate = torch.randn(B * T, HV * V, device=_DEVICE, dtype=torch.bfloat16) * 0.5
+    o_norm_w = torch.randn(V, device=_DEVICE, dtype=torch.bfloat16) * 0.5 + 1.0
+    rings_init = _make_ring_buffers(H, HV, K, V, slots=max(8, B + 2))
+    rings_eager = {k: v.clone() for k, v in rings_init.items()}
+    rings_graph = {k: v.clone() for k, v in rings_init.items()}
+
+    def run_once(rings, win):
+        return kda_verify_sm90(
+            mixed_qkv=inp["mixed"],
+            conv_weight=inp["w"],
+            conv_bias=None,
+            conv_state=inp["conv_pool"].transpose(-1, -2),
+            conv_state_indices=inp["cache_indices"],
+            intermediate_conv_window=win.transpose(-1, -2),
+            intermediate_state_indices=inp["inter_indices"],
+            a=inp["a"],
+            b=inp["b"],
+            A_log=inp["A_log"],
+            dt_bias=inp["dt_bias"],
+            ssm_states=inp["ssm"],
+            cache_indices=inp["cache_indices"],
+            intermediate_states_buffer=None,
+            scale=K**-0.5,
+            T=T,
+            num_q_heads=H,
+            num_v_heads=HV,
+            head_k_dim=K,
+            head_v_dim=V,
+            lower_bound=-5.0,
+            cache_ring=True,
+            replayssm_rawv=rings["rawv"],
+            replayssm_rawk=rings["rawk"],
+            replayssm_g=rings["g"],
+            replayssm_beta=rings["beta"],
+            norm_gate=norm_gate,
+            o_norm_weight=o_norm_w,
+            o_norm_eps=1e-5,
+            output_mode=KdaVerifyOutputMode.GATED_RMSNORM_FP8,
+            scale_column_major_tma_aligned=True,
+        )
+
+    win_eager = inp["win_pool"].clone()
+    q_eager, s_eager = run_once(rings_eager, win_eager)
+
+    # Warmup, capture, restore initial rollback buffers, then replay so the
+    # assertions prove the graph itself populates the rollback state and leaves
+    # unwritten slots untouched.
+    win_graph = inp["win_pool"].clone()
+    run_once(rings_graph, win_graph)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        q_graph, s_graph = run_once(rings_graph, win_graph)
+    win_graph.copy_(inp["win_pool"])
+    for name, buf in rings_graph.items():
+        buf.copy_(rings_init[name])
+    q_graph.zero_()
+    s_graph.fill_(-99.0)
+    g.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(q_graph.view(torch.uint8), q_eager.view(torch.uint8))
+    assert torch.equal(s_graph, s_eager)
+    assert torch.equal(win_graph, win_eager)
+    for name in rings_eager:
+        assert torch.equal(rings_graph[name], rings_eager[name]), name
+
+    # Undersized ReplaySSM rings and conflicting ring+snapshot args must fail fast.
+    short_rings = {
+        k: (
+            v[:, :, : T - 1, :].contiguous()
+            if v.ndim == 4
+            else v[:, :, : T - 1].contiguous()
+        )
+        for k, v in rings_eager.items()
+    }
+    assert not supports_kda_verify_sm90(
+        mixed_qkv=inp["mixed"],
+        conv_weight=inp["w"],
+        conv_bias=None,
+        conv_state=inp["conv_pool"].transpose(-1, -2),
+        conv_state_indices=inp["cache_indices"],
+        intermediate_conv_window=win_eager.transpose(-1, -2),
+        intermediate_state_indices=inp["inter_indices"],
+        a=inp["a"],
+        b=inp["b"],
+        A_log=inp["A_log"],
+        dt_bias=inp["dt_bias"],
+        ssm_states=inp["ssm"],
+        cache_indices=inp["cache_indices"],
+        intermediate_states_buffer=None,
+        T=T,
+        num_q_heads=H,
+        num_v_heads=HV,
+        head_k_dim=K,
+        head_v_dim=V,
+        cache_ring=True,
+        replayssm_rawv=short_rings["rawv"],
+        replayssm_rawk=short_rings["rawk"],
+        replayssm_g=short_rings["g"],
+        replayssm_beta=short_rings["beta"],
+    )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        kda_verify_sm90(
+            mixed_qkv=inp["mixed"],
+            conv_weight=inp["w"],
+            conv_bias=None,
+            conv_state=inp["conv_pool"].transpose(-1, -2),
+            conv_state_indices=inp["cache_indices"],
+            intermediate_conv_window=win_eager.transpose(-1, -2),
+            intermediate_state_indices=inp["inter_indices"],
+            a=inp["a"],
+            b=inp["b"],
+            A_log=inp["A_log"],
+            dt_bias=inp["dt_bias"],
+            ssm_states=inp["ssm"],
+            cache_indices=inp["cache_indices"],
+            intermediate_states_buffer=inp["inter_ssm"],
+            scale=K**-0.5,
+            T=T,
+            num_q_heads=H,
+            num_v_heads=HV,
+            head_k_dim=K,
+            head_v_dim=V,
+            cache_ring=True,
+            replayssm_rawv=rings_eager["rawv"],
+            replayssm_rawk=rings_eager["rawk"],
+            replayssm_g=rings_eager["g"],
+            replayssm_beta=rings_eager["beta"],
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
