@@ -1,0 +1,18 @@
+python/sglang/srt/models/glm5_next.py
+  h_65d95dfcbf63bf 113-116,991-992,994
+python/sglang/srt/models/kimi_k3.py
+  h_65d95dfcbf63bf 128-131,2891-2892,2894
+python/sglang/srt/models/kimi_linear.py
+  h_65d95dfcbf63bf 63-66,625-626,628
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "5a609e49e618c494c731b74ab7556a6e590dd17a",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
