@@ -110,6 +110,10 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
 )
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+    has_forward_context,
+)
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -984,8 +988,10 @@ class Glm5NextLinearAttention(nn.Module):
         sm90_verify_onorm = (
             is_target_verify
             and self.o_norm.activation == "sigmoid"
+            and self.o_norm.bias is None
+            and has_forward_context()
             and getattr(
-                forward_batch.attn_backend,
+                get_attn_backend(),
                 "supports_sm90_verify_onorm_handoff",
                 False,
             )
