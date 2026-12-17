@@ -1,0 +1,26 @@
+python/sglang/srt/configs/model_execution.py
+  h_65d95dfcbf63bf 38-39,202-216,225
+python/sglang/srt/layers/attention/attention_registry.py
+  h_65d95dfcbf63bf 67,93-94
+python/sglang/srt/layers/attention/linear/gdn_backend.py
+  h_65d95dfcbf63bf 404,442,493-495
+python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+  h_65d95dfcbf63bf 247-248,258,275-276,284
+python/sglang/srt/layers/attention/linear/selection.py
+  h_65d95dfcbf63bf 86,155-159,174-184,217,225,229-230,335,376-378,381-382
+test/registered/unit/layers/attention/test_gdn_kernel_resolution.py
+  h_65d95dfcbf63bf 44-49,52-59,128-130,141,145,149-153,194-245,260-274,277-289,422-593,634-637,640,658-660,680-682,700-708,711,716-728,734,736,738,741-743,757,778,814-837,841-842,847-851
+test/registered/unit/server_args/test_linear_attn_state_dtype_admission.py
+  h_65d95dfcbf63bf 213-256
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "188ac7acd86f77c955db57aa0e74087e7097a5f4",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
